@@ -58,6 +58,20 @@ static void resolver_error(const char *fmt, ...)
     fflush(stderr);
 }
 
+/* A warning line on stderr whatever SV2VHDL_QUIET says: for what may make
+ * the nets other than the design's, which is not to pass unseen */
+static void resolver_warning(const char *fmt, ...)
+{
+    va_list ap;
+    fflush(stdout);
+    fputs("** Warning: resolver: WARNING - ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -127,6 +141,10 @@ typedef struct net_info {
     endpoint_t endpoints[MAX_ENDPOINTS];
     int  n_endpoints;
     int  needs_resolution;
+    int  has_span;             /* nvc said where in its object the net is */
+    unsigned long long span_obj;    /* the object, as a number */
+    unsigned long long span_off;    /* the scalar of it the net starts at */
+    unsigned long long span_width;  /* the scalars the net has */
     struct net_info *next;
 } net_info_t;
 
@@ -134,6 +152,8 @@ typedef struct net_info {
 
 static net_info_t *g_nets = NULL;
 static int g_total_instances = 0;
+static int g_spelled = 0;   /* pins that are on a net by their spelling */
+#define MAX_SPELLED_SHOWN 8
 static int g_depth = 0;
 static char g_design_name[MAX_NAME] = {0};
 
@@ -254,12 +274,18 @@ static void get_type_attrs(vhpiHandleT inst, const char *port_name,
 
 /*
  * The net each port of an instance is on, through the nvc extension
- * nvc_vhpi_get_port_map_nets: "FORMAL=:TOP:G(1):FEED;...", the hierarchical
- * name of the signal that the port's actual stands for, by the region that
- * declares it.  A signal declared in a generate or a block statement is a
- * net of that region, and a different one in each iteration of a
- * for-generate; an alias and a block statement's port are followed to the
- * signal they stand for.
+ * nvc_vhpi_get_port_map_nets: "FORMAL=:TOP:G(1):FEED(3);...", the
+ * hierarchical name of the signal that the port's actual stands for, by the
+ * region that declares it, and the part of it that is meant.  A signal
+ * declared in a generate or a block statement is a net of that region, and
+ * a different one in each iteration of a for-generate; an alias and a block
+ * statement's port are followed to the signal they stand for.  nvc takes
+ * the part from what its kernel joined the port to, so an index that only
+ * running the design gives and a slice ("V(7 downto 4)") are the elements
+ * that are meant, also behind a conversion.  A name after a "~" is one
+ * that does not say which part is meant: nvc could not evaluate an index
+ * of it, and the kernel has no joint for the port that leads to one part
+ * of a signal.
  * Looked up at run time: an nvc without the extension gives NULL, and every
  * actual is then taken for a signal of the architecture around the instance.
  */
@@ -276,6 +302,25 @@ static const char *get_port_map_nets(vhpiHandleT inst)
                             "a port map's actual is declared: a signal "
                             "declared in a generate or block statement is "
                             "taken for one of the architecture around it");
+    }
+    return fn ? (const char *)fn(inst) : NULL;
+}
+
+/*
+ * Where in its object the net of each port is, through the nvc extension
+ * nvc_vhpi_get_port_map_spans: "FORMAL=object,offset,width;...", for the
+ * ports whose net nvc names by what its kernel joined them to.  Two nets
+ * that share scalars of one object without being the same part of it are
+ * found by these (check_spans).  NULL from an nvc without the extension.
+ */
+static const char *get_port_map_spans(vhpiHandleT inst)
+{
+    typedef const vhpiCharT *(*fn_t)(vhpiHandleT);
+    static fn_t fn = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        fn = (fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_get_port_map_spans");
     }
     return fn ? (const char *)fn(inst) : NULL;
 }
@@ -463,12 +508,16 @@ static void get_type_info(vhpiHandleT sig, char *sig_type_buf, size_t stbufsz,
  * ".test_tran_str.gen_chain(1)"
  *
  * A net is named by the signal that the pin's actual stands for, where it
- * is declared: nvc says which that is (get_port_map_nets), a signal of the
- * architecture or of a generate or block statement between it and the
- * instance.  Where nvc names none (a signal of a package, a part of an
- * alias or of a block's port), the actual is known by its spelling and
- * sig_prefix, the ename path of the enclosing architecture (e.g.
- * ".test_tran_str"), as every actual once was.
+ * is declared, and the part of it that is meant: nvc says which that is
+ * (get_port_map_nets), a signal of the architecture, of a generate or block
+ * statement between it and the instance, or of a package.  Where nvc names
+ * none (its kernel joined the port to no one part of a signal and the
+ * actual as written leads to none: a pin behind a conversion to a record,
+ * on an element of an alias of a slice), the actual is known by its
+ * spelling and sig_prefix, the ename path of the enclosing architecture
+ * (e.g. ".test_tran_str"), as every actual once was; where nvc's name does
+ * not say which part is meant, the pin joins those spelled the same.  Both
+ * are said, for the first few pins.
  * A pin left open is a net of its own, "<instance>.<port>.open".
  */
 static void scan_instances(vhpiHandleT region, const char *path_prefix,
@@ -530,12 +579,16 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
         indent();
         resolver_printf("    portmap: %s", (const char *)portmap);
 
-        /* The net of each port (NULL: an nvc that cannot say) */
-        const char *nets = get_port_map_nets(inst);
+        /* The net of each port (NULL: an nvc that cannot say), kept: the
+         * string is nvc's until it is asked for the spans */
+        const char *nets_now = get_port_map_nets(inst);
+        char *nets = nets_now ? strdup(nets_now) : NULL;
+        const char *spans = get_port_map_spans(inst);
 
         /* Scan inout ports, using port map to identify actual signals */
         vhpiHandleT piter = vhpi_iterator(vhpiPortDecls, inst);
         if (!piter) {
+            free(nets);
             vhpi_release_handle(inst);
             continue;
         }
@@ -602,16 +655,44 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
              * iteration of a generate; else sig_prefix + "." + actual */
             char net_full[MAX_NAME];
             char net_name[MAX_NAME];
+            int unsure = 0, unnamed = 0;
             if (is_open)
                 snprintf(net_name, sizeof(net_name), "%s.%s.open",
                          inst_ename, port_lower);
             else if (nets && portmap_lookup(nets, port_name,
                                             net_full, sizeof(net_full))
-                     && net_full[0] != '\0')
-                vhpi_to_ename(net_full, net_name, sizeof(net_name));
-            else
+                     && net_full[0] != '\0') {
+                unsure = net_full[0] == '~';
+                vhpi_to_ename(net_full + unsure, net_name, sizeof(net_name));
+            }
+            else {
+                unnamed = nets != NULL;
                 snprintf(net_name, sizeof(net_name), "%s.%s",
                          sig_prefix, actual);
+            }
+
+            /* A pin that takes part in its net and is on it by the
+             * spelling of its actual: nvc names a net that does not say
+             * which part of the signal is meant, or names none.  The
+             * pins that are spelled alike may be on different wires, and
+             * pins on one wire may be spelled differently */
+            if ((unsure || unnamed) && strcmp(mode_str, "in") != 0
+                && ++g_spelled <= MAX_SPELLED_SHOWN) {
+                if (unsure)
+                    resolver_warning("the actual of %s.%s is %s, of which "
+                                     "nvc cannot tell the part that is "
+                                     "meant: the pin is on net %s with "
+                                     "every pin whose actual is spelled "
+                                     "the same", inst_ename, port_lower,
+                                     actual, net_name);
+                else
+                    resolver_warning("nvc cannot tell what the actual %s "
+                                     "of %s.%s is a part of: the pin is on "
+                                     "net %s with every pin of its "
+                                     "architecture whose actual is spelled "
+                                     "the same", actual, inst_ename,
+                                     port_lower, net_name);
+            }
 
             /* External name paths for implicit signals:
              * .top.inst.port.driver and .top.inst.port.other */
@@ -625,6 +706,12 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
              * to the same signal form one resolution group */
             net_info_t *net = find_or_create_net(net_name);
             if (net) {
+                char span[96];
+                if (!is_open && !net->has_span && spans
+                    && portmap_lookup(spans, port_name, span, sizeof(span))
+                    && sscanf(span, "%llx,%llu,%llu", &net->span_obj,
+                              &net->span_off, &net->span_width) == 3)
+                    net->has_span = 1;
                 read_net_init(net);
                 char kind_lower[24];
                 safe_copy(kind_lower, entity_name ? entity_name : "",
@@ -646,6 +733,7 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
             vhpi_release_handle(port);
         }
         vhpi_release_handle(piter);
+        free(nets);
         vhpi_release_handle(inst);
     }
     vhpi_release_handle(iter);
@@ -706,6 +794,73 @@ static void walk_hierarchy(vhpiHandleT region, const char *path_prefix,
 }
 
 /* ---------- Analysis ---------- */
+
+static int span_cmp(const void *a, const void *b)
+{
+    const net_info_t *x = *(net_info_t *const *)a;
+    const net_info_t *y = *(net_info_t *const *)b;
+    if (x->span_obj != y->span_obj)
+        return x->span_obj < y->span_obj ? -1 : 1;
+    if (x->span_off != y->span_off)
+        return x->span_off < y->span_off ? -1 : 1;
+    if (x->span_width != y->span_width)
+        return x->span_width < y->span_width ? -1 : 1;
+    return 0;
+}
+
+/*
+ * Nets are told apart by the part of a signal they are.  Two that share
+ * scalars of one signal (a pin on a slice and one on an element of it, a
+ * pin on a record and one on a field of it, a vector of one element and
+ * that element) are resolved apart, each as if the other were not there,
+ * which is not what the design says: nothing here resolves a net by its
+ * elements.  It is said, once for each such net, up to a few.  So is the
+ * number of pins beyond the first few that are on a net by the spelling
+ * of their actual (scan_instances).
+ */
+static void check_spans(void)
+{
+    if (g_spelled > MAX_SPELLED_SHOWN)
+        resolver_warning("%d more pins are on a net by the spelling of "
+                         "their actual", g_spelled - MAX_SPELLED_SHOWN);
+
+    int n = 0;
+    for (net_info_t *p = g_nets; p; p = p->next)
+        n += p->has_span;
+    if (n < 2)
+        return;
+
+    net_info_t **v = malloc(n * sizeof(*v));
+    if (!v)
+        return;
+    n = 0;
+    for (net_info_t *p = g_nets; p; p = p->next)
+        if (p->has_span)
+            v[n++] = p;
+    qsort(v, n, sizeof(*v), span_cmp);
+
+    int found = 0;
+    net_info_t *reach = v[0];   /* the net that ends last, so far */
+    for (int i = 1; i < n; i++) {
+        net_info_t *c = v[i];
+        if (c->span_obj != reach->span_obj) {
+            reach = c;
+            continue;
+        }
+        if (c->span_off < reach->span_off + reach->span_width
+            && ++found <= 8)
+            resolver_warning("nets %s and %s share scalars of one signal "
+                             "and are resolved apart", reach->net_name,
+                             c->net_name);
+        if (c->span_off + c->span_width
+            > reach->span_off + reach->span_width)
+            reach = c;
+    }
+    if (found > 8)
+        resolver_warning("%d more nets share a part of a signal with "
+                         "another", found - 8);
+    free(v);
+}
 
 static void analyze_nets(void)
 {
@@ -1515,6 +1670,7 @@ static void cleanup(void)
     }
     g_nets = NULL;
     g_total_instances = 0;
+    g_spelled = 0;
 }
 
 /* ---------- VHPI callbacks ---------- */
@@ -1555,6 +1711,7 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
 
     resolver_printf("");
     resolver_printf("--- Analysis ---");
+    check_spans();
     analyze_nets();
 
     /* Report */

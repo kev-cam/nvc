@@ -5323,44 +5323,82 @@ vhpiHandleT vhpi_bind_foreign(const char *obj_lib, const char *model,
 ////////////////////////////////////////////////////////////////////////////////
 // NVC extension: port map actual signal discovery
 
+static bool try_eval_int(tree_t t, c_abstractRegion *region, int64_t *result);
+
 /*
  * Look up a generic declaration's concrete value from ancestor block genmaps.
  * Walks UpperRegion chain to find a block whose genmap provides the value
  * for the given generic declaration (used for for-generate loop variables).
+ *
+ * A value that is no literal is by other generics: those of the regions
+ * around where the instance gives it (an expression of a generate's
+ * parameter, of the generics there), those of its own interface where it
+ * is a default.  It is evaluated from where the search began: a generic is
+ * known by its declaration, not by its name, so all of them are found from
+ * there.  The block of a component is no region, and stands between an
+ * instance that is bound through one and the region above: its generics
+ * are looked up as well.
  */
 static bool lookup_generic_value(c_abstractRegion *region, tree_t generic_decl,
                                  int64_t *value)
 {
+   static int depth = 0;
+   if (depth > 100)
+      return false;
+
+   rt_model_t *m = vhpi_context()->model;
+
    for (c_abstractRegion *r = region; r != NULL; r = r->UpperRegion) {
-      tree_t block = r->tree;
-      if (block == NULL)
+      tree_t blocks[2] = { r->tree, NULL };
+      if (blocks[0] == NULL)
          continue;
 
-      const int ngenerics = tree_generics(block);
-      const int ngenmaps = tree_genmaps(block);
+      if (m != NULL && tree_kind(blocks[0]) == T_BLOCK) {
+         rt_scope_t *s = r->scope ?: find_scope(m, blocks[0]);
+         rt_scope_t *up = s != NULL ? s->parent : NULL;
+         if (up != NULL && up->kind == SCOPE_INSTANCE && up->where != NULL
+             && tree_kind(up->where) == T_BLOCK
+             && (r->UpperRegion == NULL
+                 || up->where != r->UpperRegion->tree))
+            blocks[1] = up->where;
+      }
 
-      for (int i = 0; i < ngenerics && i < ngenmaps; i++) {
-         if (tree_generic(block, i) == generic_decl) {
+      for (int b = 0; b < 2 && blocks[b] != NULL; b++) {
+         tree_t block = blocks[b];
+         const int ngenerics = tree_generics(block);
+         const int ngenmaps = tree_genmaps(block);
+
+         for (int i = 0; i < ngenerics && i < ngenmaps; i++) {
+            if (tree_generic(block, i) != generic_decl)
+               continue;
+
             tree_t map = tree_genmap(block, i);
-            if (tree_has_value(map)) {
-               tree_t val = tree_value(map);
-               if (tree_kind(val) == T_LITERAL
-                   && tree_subkind(val) == L_INT) {
-                  *value = tree_ival(val);
-                  return true;
-               }
+            if (!tree_has_value(map))
+               return false;
+
+            tree_t val = tree_value(map);
+            if (tree_kind(val) == T_LITERAL && tree_subkind(val) == L_INT) {
+               *value = tree_ival(val);
+               return true;
             }
+
+            depth++;
+            const bool ok = try_eval_int(val, region, value);
+            depth--;
+            return ok;
          }
       }
    }
+
    return false;
 }
 
 /*
  * Try to evaluate a tree expression to a constant integer.
  * Handles: T_LITERAL, T_REF (constants, generics, enums), T_QUALIFIED,
- *          T_FCALL (basic integer arithmetic: +, -, *, /, mod, rem, negate).
- * Uses the region context to resolve generate loop variables.
+ *          T_FCALL (basic integer arithmetic: +, -, *, /, mod, rem, **,
+ *          negate, abs).
+ * Uses the region context to resolve generate loop variables and generics.
  */
 static bool try_eval_int(tree_t t, c_abstractRegion *region, int64_t *result)
 {
@@ -5415,6 +5453,7 @@ static bool try_eval_int(tree_t t, c_abstractRegion *region, int64_t *result)
             switch (kind) {
             case S_NEGATE:   *result = -a; return true;
             case S_IDENTITY: *result = a;  return true;
+            case S_ABS:      *result = a < 0 ? -a : a; return true;
             default: return false;
             }
          }
@@ -5434,8 +5473,12 @@ static bool try_eval_int(tree_t t, c_abstractRegion *region, int64_t *result)
                *result = a / b;
                return true;
             case S_MOD:
+               // The result of mod has the sign of its right operand
+               // (rem, and C's %, that of the left): -1 mod 4 is 3
                if (b == 0) return false;
                *result = a % b;
+               if (*result != 0 && (*result < 0) != (b < 0))
+                  *result += b;
                return true;
             case S_REM:
                if (b == 0) return false;
@@ -5462,57 +5505,81 @@ static bool try_eval_int(tree_t t, c_abstractRegion *region, int64_t *result)
 
 /*
  * Format a tree expression (actual in a port map) as a VHPI-compatible name.
- * Handles: T_REF, T_ARRAY_REF, T_RECORD_REF, T_OPEN, T_LITERAL, T_FCALL
+ * Handles: T_REF, T_ARRAY_REF, T_ARRAY_SLICE, T_RECORD_REF, T_OPEN
  * Uses the region context to resolve generate loop variable expressions.
  * Appends to the text buffer.
+ *
+ * Returns false if the name as formatted does not say which object is
+ * meant: an index or the bounds of a slice that could not be evaluated
+ * here are spelled as written, or "?" (a slice: "(slice)"), and two
+ * different elements of one array can then be spelled the same.
  */
-static void format_actual_name(text_buf_t *tb, tree_t actual,
+static bool format_actual_name(text_buf_t *tb, tree_t actual,
                                c_abstractRegion *region)
 {
    switch (tree_kind(actual)) {
    case T_REF:
       tb_istr(tb, tree_ident(tree_ref(actual)));
-      break;
+      return true;
 
    case T_ARRAY_REF:
-      format_actual_name(tb, tree_value(actual), region);
-      tb_cat(tb, "(");
-      for (int i = 0; i < tree_params(actual); i++) {
-         if (i > 0) tb_cat(tb, ",");
-         tree_t p = tree_param(actual, i);
-         tree_t v = tree_value(p);
-         int64_t ival;
-         if (try_eval_int(v, region, &ival))
-            tb_printf(tb, "%"PRIi64, ival);
-         else
-            format_actual_name(tb, v, region);
+      {
+         bool exact = format_actual_name(tb, tree_value(actual), region);
+         tb_cat(tb, "(");
+         for (int i = 0; i < tree_params(actual); i++) {
+            if (i > 0) tb_cat(tb, ",");
+            tree_t p = tree_param(actual, i);
+            tree_t v = tree_value(p);
+            int64_t ival;
+            if (try_eval_int(v, region, &ival))
+               tb_printf(tb, "%"PRIi64, ival);
+            else {
+               (void)format_actual_name(tb, v, region);
+               exact = false;
+            }
+         }
+         tb_cat(tb, ")");
+         return exact;
       }
-      tb_cat(tb, ")");
-      break;
 
    case T_ARRAY_SLICE:
-      format_actual_name(tb, tree_value(actual), region);
-      tb_cat(tb, "(slice)");
-      break;
+      {
+         bool exact = format_actual_name(tb, tree_value(actual), region);
+         tree_t r = tree_range(actual, 0);
+         const range_kind_t kind = tree_subkind(r);
+         int64_t left, right;
+         if ((kind == RANGE_TO || kind == RANGE_DOWNTO)
+             && try_eval_int(tree_left(r), region, &left)
+             && try_eval_int(tree_right(r), region, &right))
+            tb_printf(tb, "(%"PRIi64" %s %"PRIi64")", left,
+                      kind == RANGE_TO ? "to" : "downto", right);
+         else {
+            tb_cat(tb, "(slice)");
+            exact = false;
+         }
+         return exact;
+      }
 
    case T_RECORD_REF:
-      format_actual_name(tb, tree_value(actual), region);
-      tb_cat(tb, ".");
-      tb_istr(tb, tree_ident(actual));
-      break;
+      {
+         const bool exact =
+            format_actual_name(tb, tree_value(actual), region);
+         tb_cat(tb, ".");
+         tb_istr(tb, tree_ident(actual));
+         return exact;
+      }
 
    case T_OPEN:
       tb_cat(tb, "OPEN");
-      break;
+      return true;
 
    case T_TYPE_CONV:
    case T_CONV_FUNC:
-      format_actual_name(tb, tree_value(actual), region);
-      break;
+      return format_actual_name(tb, tree_value(actual), region);
 
    default:
       tb_cat(tb, "?");
-      break;
+      return false;
    }
 }
 
@@ -5549,7 +5616,10 @@ static tree_t port_map_formal(tree_t block, tree_t map)
  * Both formal and actual use uppercase VHDL identifiers.
  * For array elements: "AC(0)", for record fields: "REC.FIELD"
  * Open ports are represented as "OPEN".
- * Generate loop variable expressions (e.g., i+1) are evaluated to constants.
+ * Generate loop variable expressions (e.g., i+1) are evaluated to constants,
+ * and so are the bounds of a slice: "V(7 downto 4)".  What cannot be
+ * evaluated without running the design is spelled as written, or "?", and a
+ * slice with such a bound "(slice)".
  *
  * Returns NULL if the handle is not a component instance or on error.
  * The returned string is statically allocated and overwritten on next call.
@@ -5595,7 +5665,7 @@ const vhpiCharT *nvc_vhpi_get_port_map(vhpiHandleT inst_handle)
       }
       else {
          tree_t actual = tree_value(map);
-         format_actual_name(tb, actual, r->UpperRegion);
+         (void)format_actual_name(tb, actual, r->UpperRegion);
       }
    }
 
@@ -5740,10 +5810,11 @@ static tree_t block_port_actual(tree_t block, tree_t port)
  * Returns false, with nothing appended, where the net cannot be named this
  * way: the actual is no name (open, an expression), its object is not of
  * the regions around (a signal of a package), or it is an alias or a block
- * port that is not followed.
+ * port that is not followed.  *exact is cleared where the name is given
+ * but does not say which part of the object is meant (format_actual_name).
  */
 static bool format_net_name(text_buf_t *tb, tree_t actual,
-                            c_abstractRegion *from, int depth)
+                            c_abstractRegion *from, int depth, bool *exact)
 {
    tree_t decl = actual_prefix_decl(actual);
    if (decl == NULL || depth > 16)
@@ -5761,7 +5832,7 @@ static bool format_net_name(text_buf_t *tb, tree_t actual,
          if (name == NULL)
             return false;
 
-         return format_net_name(tb, name, it, depth + 1);
+         return format_net_name(tb, name, it, depth + 1, exact);
       }
       else if (it->object.kind == vhpiBlockStmtK
                && tree_kind(decl) == T_PORT_DECL) {
@@ -5773,48 +5844,1096 @@ static bool format_net_name(text_buf_t *tb, tree_t actual,
             return false;
 
          // Written in the block's header, in sight of the block's generics
-         return format_net_name(tb, name, it, depth + 1);
+         return format_net_name(tb, name, it, depth + 1, exact);
       }
 
       format_region_path(tb, it);
       tb_cat(tb, ":");
-      format_actual_name(tb, actual, from);
+      if (!format_actual_name(tb, actual, from))
+         *exact = false;
       return true;
    }
 
    return false;
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// The net of a port as the kernel has it
+//
+// A port map is carried out by the code that elaborates the instance, and
+// what it joined is then in the model: a nexus of the port's signal and a
+// nexus of the signal it is mapped to, one a source of the other.  For a
+// port that is mapped whole to a name, the nexus that its first one is
+// joined to outside the instance is where the object that the name stands
+// for starts, however the name was written: an element at an index that
+// only running the design gives, a slice, an alias of a part.  The place in
+// the signal, and the number of scalars the port has, say which part of
+// which object that is; the name is made from those.
+
+typedef struct {
+   rt_signal_t *signal;    // The signal that the part starts in
+   int64_t      offset;    // Scalars into that signal
+   int64_t      width;     // Scalars in the part
+} net_part_t;
+
+typedef struct {
+   int64_t left;
+   int64_t length;
+   bool    downto;
+} net_dim_t;
+
+#define NET_MAX_DIMS 8
+
+static bool scope_within(rt_scope_t *s, rt_scope_t *outer)
+{
+   for (; s != NULL; s = s->parent) {
+      if (s == outer)
+         return true;
+   }
+
+   return false;
+}
+
+static bool composite_scope(rt_scope_t *s)
+{
+   return s->kind == SCOPE_ARRAY || s->kind == SCOPE_RECORD;
+}
+
 /*
- * NVC extension: the nets that the ports of an instance are on.
- * Format: "formal1=net1;formal2=net2;...", the formals in the order and
- * the spelling of nvc_vhpi_get_port_map.
- *
- * A net is the hierarchical name of the object that the actual stands
- * for: the labels from the root instance down to the region that declares
- * it, each after a colon, then a colon and the name as
- * nvc_vhpi_get_port_map spells it, e.g. ":TOP:G(1):FEED(3)".  The region
- * is the architecture around the instance for a signal or a port of it,
- * and the block statement or the generate statement that declares the
- * signal otherwise: each iteration of a for-generate is a region of its
- * own, so a signal declared in one is a different net in every iteration.
- * An alias is followed to the name it is an alias of, and a port of a block
- * statement to what the block's port map connects it to, where the whole of
- * it is meant and it stands for a plain name; a port of an entity is not
- * followed, it is the net.
- *
- * The net is empty where it cannot be named this way: the actual is open
- * or an expression, its object is a signal of a package, or it is an alias
- * or a block's port that is not followed (a part of it is meant, it is
- * mapped in parts or through a conversion, or it is open).  nvc_vhpi_get_
- * port_map still gives the actual's spelling then.
- *
- * Returns NULL if the handle is not an instance (a component instance or
- * the root), if the instance has no ports, or on error.  The string is
- * nvc's, and good until the next call.
+ * Is the port of this element of a port map mapped whole, and to a name?
+ * Only then is where the port's first nexus is joined the start of the
+ * object that the actual stands for.  A conversion on either side is
+ * looked through.  Returns the type of the actual's name, or NULL.
  */
-DLLEXPORT
-const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
+static type_t port_mapped_whole(tree_t map)
+{
+   if (tree_subkind(map) == P_NAMED) {
+      tree_t name = tree_name(map);
+      switch (tree_kind(name)) {
+      case T_TYPE_CONV:
+      case T_CONV_FUNC:
+         name = tree_value(name);
+         break;
+      default:
+         break;
+      }
+
+      if (tree_kind(name) != T_REF)
+         return NULL;   // A part of the port
+   }
+
+   if (!tree_has_value(map))
+      return NULL;
+
+   tree_t value = tree_value(map);
+   switch (tree_kind(value)) {
+   case T_TYPE_CONV:
+   case T_CONV_FUNC:
+      value = tree_value(value);
+      break;
+   default:
+      break;
+   }
+
+   switch (tree_kind(value)) {
+   case T_REF:
+   case T_ARRAY_REF:
+   case T_ARRAY_SLICE:
+   case T_RECORD_REF:
+   case T_EXTERNAL_NAME:
+      return tree_type(value);
+   default:
+      return NULL;   // Open, an expression
+   }
+}
+
+// Does the port map of a block map this port of it whole, to one name?
+static bool block_maps_whole(tree_t block, tree_t port)
+{
+   int found = 0;
+
+   const int nparams = tree_params(block);
+   for (int i = 0; i < nparams; i++) {
+      tree_t map = tree_param(block, i);
+      if (port_map_formal(block, map) != port)
+         continue;
+      else if (++found > 1 || port_mapped_whole(map) == NULL)
+         return false;
+   }
+
+   return found == 1;
+}
+
+typedef struct {
+   rt_nexus_t *first;      // The first nexus on the other side
+   bool        conv;       // The joint is through a conversion
+   int64_t     scalars;    // What the conversion is to, on the other side
+   int64_t     own;        // What it is of, in the signal of this side
+} net_joint_t;
+
+/*
+ * One more nexus of a run in a signal: the first of them is kept, and how
+ * far the last one reaches.  False if it is of another signal than those
+ * before it.  The kernel may list a nexus more than once (it adds one that
+ * is split off to a conversion once for each output of the conversion), so
+ * a run is measured by what it spans.
+ */
+static bool span_nexus(rt_nexus_t *n, rt_nexus_t **first, int64_t *end)
+{
+   if (*first != NULL && n->signal != (*first)->signal)
+      return false;
+   else if (*first == NULL || n->offset < (*first)->offset)
+      *first = n;
+
+   const int64_t to = n->offset / n->size + n->width;
+   if (to > *end)
+      *end = to;
+
+   return true;
+}
+
+/*
+ * What a port map joined to this nexus of a port of the block of `scope`,
+ * on the side away from the block: a nexus of the signal that the port is
+ * mapped to.  False if there is none (the port is open).  Nexuses inside
+ * the block that the port is in turn mapped to (the ports of instances in
+ * it) are joined in the same way, and are told from the one outside by
+ * where their signals are.
+ *
+ * A port that is mapped through a conversion is joined to all that the
+ * conversion is to at once: the first nexus of that, how many scalars it
+ * is (a conversion may be between objects of different sizes), and how
+ * many scalars of this side's signal the conversion is of.  False if what
+ * it is to is not all in one signal (a record).
+ */
+static bool outer_joint(rt_nexus_t *n, rt_scope_t *scope, net_joint_t *j)
+{
+   rt_nexus_t *first = NULL, *own = NULL;
+   int64_t end = 0, own_end = 0;
+
+   *j = (net_joint_t){};
+
+   // A port that is written: the nexus outside has it for a source, or
+   // has the conversion of it
+   for (rt_source_t *o = n->outputs; o != NULL; o = o->chain_output) {
+      if (o->tag != SOURCE_PORT)
+         continue;
+
+      rt_nexus_t *out = o->u.port.output;
+      if (out == NULL || scope_within(out->signal->parent, scope))
+         continue;
+
+      rt_conv_func_t *cf = o->u.port.conv_func;
+      if (cf == NULL) {
+         j->first = out;
+         return true;
+      }
+      else if (!span_nexus(out, &first, &end))
+         return false;
+
+      for (unsigned i = 0; i < cf->ninputs; i++) {
+         rt_nexus_t *in = cf->inputs[i].nexus;
+         if (in != NULL && in->signal == n->signal)
+            (void)span_nexus(in, &own, &own_end);
+      }
+   }
+
+   // A port that is only read has the nexus outside for its source, or
+   // a conversion of what is outside
+   if (first == NULL && n->n_sources > 0) {
+      for (rt_source_t *s = &(n->sources); s != NULL; s = s->chain_input) {
+         if (s->tag != SOURCE_PORT)
+            continue;
+
+         rt_conv_func_t *cf = s->u.port.conv_func;
+         if (cf == NULL) {
+            rt_nexus_t *in = s->u.port.input;
+            if (in != NULL && !scope_within(in->signal->parent, scope)) {
+               j->first = in;
+               return true;
+            }
+
+            continue;
+         }
+
+         bool outside = false;
+         for (unsigned i = 0; i < cf->ninputs; i++) {
+            rt_nexus_t *in = cf->inputs[i].nexus;
+            if (in == NULL || scope_within(in->signal->parent, scope))
+               continue;
+            else if (!span_nexus(in, &first, &end))
+               return false;
+
+            outside = true;
+         }
+
+         if (!outside)
+            continue;
+
+         for (rt_source_t *p = cf->outputs; p != NULL; p = p->chain_output) {
+            rt_nexus_t *out = p->u.port.output;
+            if (out != NULL && out->signal == n->signal)
+               (void)span_nexus(out, &own, &own_end);
+         }
+      }
+   }
+
+   if (first == NULL)
+      return false;
+
+   j->first   = first;
+   j->conv    = true;
+   j->scalars = end - first->offset / first->size;
+   j->own     = own != NULL ? own_end - own->offset / own->size : 0;
+   return true;
+}
+
+/*
+ * The same for a run of `width` scalars that starts at a nexus, of a port
+ * that is mapped in parts: the first nexus outside, if every nexus of the
+ * run is joined outside, plainly, to the next scalars of one signal, in
+ * the order of the run.  Parts that are mapped to things apart, or through
+ * a conversion, are no part of any signal.
+ */
+static rt_nexus_t *outer_run(rt_nexus_t *start, int64_t width,
+                             rt_scope_t *scope)
+{
+   rt_nexus_t *first = NULL;
+   int64_t done = 0, next = 0;
+
+   for (rt_nexus_t *n = start; n != NULL && done < width; n = n->chain) {
+      net_joint_t j;
+      if (!outer_joint(n, scope, &j) || j.conv)
+         return NULL;
+
+      const int64_t to = j.first->offset / j.first->size;
+      if (first == NULL) {
+         first = j.first;
+         next = to + n->width;
+      }
+      else if (j.first->signal != first->signal || to != next)
+         return NULL;
+      else
+         next += n->width;
+
+      done += n->width;
+   }
+
+   return done == width ? first : NULL;
+}
+
+// The nexus of a signal that starts at a scalar of it, if one does
+static rt_nexus_t *nexus_at(rt_signal_t *s, int64_t offset)
+{
+   rt_nexus_t *n = &(s->nexus);
+   for (unsigned i = 0; i < s->n_nexus && n != NULL; i++, n = n->chain) {
+      if (n->offset / n->size == offset)
+         return n;
+   }
+
+   return NULL;
+}
+
+// The scalars of all the signals below a scope of a composite signal.
+// The elements of an array are alike, so one of them is counted.
+static int64_t scope_scalars(rt_scope_t *s)
+{
+   int64_t total = 0;
+   for (int i = 0; i < s->signals.count; i++)
+      total += signal_width(s->signals.items[i]);
+
+   if (s->kind == SCOPE_ARRAY && s->children.count > 0)
+      total += s->children.count * scope_scalars(s->children.items[0]);
+   else {
+      for (int i = 0; i < s->children.count; i++)
+         total += scope_scalars(s->children.items[i]);
+   }
+
+   return total;
+}
+
+static rt_signal_t *scope_signal(rt_scope_t *s, tree_t where)
+{
+   for (int i = 0; i < s->signals.count; i++) {
+      if (s->signals.items[i]->where == where)
+         return s->signals.items[i];
+   }
+
+   return NULL;
+}
+
+// The type of a field of an object of a record type, with what the object's
+// subtype says of it
+static type_t record_field_type(type_t type, type_t base, tree_t f)
+{
+   type_t ft = tree_type(f);
+   if (base != type && type_is_unconstrained(ft)) {
+      tree_t ec = type_constraint_for_field(type, f);
+      if (ec != NULL)
+         return tree_type(ec);
+   }
+
+   return ft;
+}
+
+/*
+ * The first of the signals of a composite signal, in the order of its type:
+ * the fields of a record are signals and scopes of their own, the elements
+ * of an array of records a scope each.
+ */
+static rt_signal_t *scope_first_signal(rt_scope_t *s, type_t type)
+{
+   if (s->kind == SCOPE_ARRAY) {
+      if (s->children.count > 0)
+         return scope_first_signal(s->children.items[0],
+                                   type_elem_recur(type));
+      else if (s->signals.count > 0)
+         return s->signals.items[0];
+      else
+         return NULL;
+   }
+   else if (type_is_record(type)) {
+      type_t base = type_base_recur(type);
+      if (type_fields(base) == 0)
+         return NULL;
+
+      tree_t f = type_field(base, 0);
+      rt_signal_t *fs = scope_signal(s, f);
+      if (fs != NULL)
+         return fs;
+
+      rt_scope_t *fc = child_scope(s, f);
+      if (fc == NULL)
+         return NULL;
+
+      return scope_first_signal(fc, record_field_type(type, base, f));
+   }
+   else
+      return NULL;
+}
+
+/*
+ * The scalars of a composite signal that come before those of one of its
+ * signals, in the order of its type: from the signal up to the scope `top`
+ * of the whole object, at a record the fields before, at an array the
+ * elements before.  False if the signal is not below that scope.
+ */
+static bool scope_before(const rt_signal_t *sig, const rt_scope_t *top,
+                         int64_t *before)
+{
+   tree_t where = sig->where;        // What is below, in the scope s
+   const rt_scope_t *below = NULL;   // Its scope, NULL for the signal
+
+   for (rt_scope_t *s = sig->parent; s != NULL && composite_scope(s);
+        below = s, where = s->where, s = s->parent) {
+
+      if (s->kind == SCOPE_ARRAY) {
+         // The one signal of all the elements has nothing before it
+         if (below != NULL) {
+            int pos = 0;
+            while (pos < s->children.count && s->children.items[pos] != below)
+               pos++;
+
+            if (pos == s->children.count)
+               return false;
+
+            *before += pos * scope_scalars(s->children.items[0]);
+         }
+      }
+      else {
+         // The scope of an element of an array of records has the array's
+         // declaration for its own
+         type_t type = tree_type(s->where);
+         if (type_is_array(type))
+            type = type_elem_recur(type);
+
+         if (!type_is_record(type))
+            return false;
+
+         type_t base = type_base_recur(type);
+         const int nfields = type_fields(base);
+         int i;
+         for (i = 0; i < nfields; i++) {
+            tree_t f = type_field(base, i);
+            if (f == where)
+               break;
+
+            rt_signal_t *fs = scope_signal(s, f);
+            rt_scope_t *fc = fs == NULL ? child_scope(s, f) : NULL;
+            if (fs != NULL)
+               *before += signal_width(fs);
+            else if (fc != NULL)
+               *before += scope_scalars(fc);
+            else
+               return false;
+         }
+
+         if (i == nfields)
+            return false;
+      }
+
+      if (s == top)
+         return true;
+   }
+
+   return false;
+}
+
+static bool eval_dim(tree_t r, c_abstractRegion *region, net_dim_t *d)
+{
+   const range_kind_t kind = tree_subkind(r);
+   if (kind != RANGE_TO && kind != RANGE_DOWNTO)
+      return false;
+
+   int64_t left, right;
+   if (!try_eval_int(tree_left(r), region, &left)
+       || !try_eval_int(tree_right(r), region, &right))
+      return false;
+
+   d->left   = left;
+   d->downto = (kind == RANGE_DOWNTO);
+   d->length = d->downto ? left - right + 1 : right - left + 1;
+   if (d->length < 0)
+      d->length = 0;
+
+   return true;
+}
+
+static int64_t dim_index(const net_dim_t *d, int64_t pos)
+{
+   return d->downto ? d->left - pos : d->left + pos;
+}
+
+/*
+ * The bounds that an object of an array type has at run time, where its
+ * type does not have them constant: an unconstrained port has those of its
+ * actual, and a bound may be by a constant that only running the design
+ * gives.  The variable of such a signal holds them after the signal.  It
+ * is a variable of the unit that declares the signal: the region's, for
+ * what the region itself declares, and that of an instance of a package
+ * (`pack`) for the signals of the instance.  False for an object whose
+ * bounds are in its type, and where the variable is not found.
+ */
+static bool object_dims(c_abstractRegion *region, tree_t decl, tree_t pack,
+                        net_dim_t *dims)
+{
+   type_t type = tree_type(decl);
+   if (region == NULL || !type_is_array(type) || type_const_bounds(type))
+      return false;
+
+   const int ndims = dimension_of(type);
+   if (ndims > NET_MAX_DIMS)
+      return false;
+
+   // Where the variable of such a signal has its bounds, a left and a
+   // length for each dimension
+   const jit_layout_t *l = signal_layout_of(type);
+   const layout_part_t *bp = NULL;
+   for (int i = 0; l != NULL && i < l->nparts; i++) {
+      if (l->parts[i].class == LC_BOUNDS)
+         bp = &(l->parts[i]);
+   }
+
+   if (bp == NULL || bp->repeat != ndims * 2)
+      return false;
+
+   rt_model_t *m = vhpi_context()->model;
+   rt_scope_t *scope = region->scope ?: find_scope(m, region->tree);
+   if (scope == NULL || scope->privdata == MPTR_INVALID
+       || *mptr_get(scope->privdata) == NULL)
+      return false;
+
+   jit_t *j = vhpi_context()->jit;
+   jit_handle_t handle;
+   if (pack != NULL)
+      handle = jit_lazy_compile(j, ident_prefix(scope->name,
+                                                tree_ident(pack), '.'));
+   else if (!region_declares(region, decl))
+      return false;
+   else {
+      if (region->handle == JIT_HANDLE_INVALID)
+         region->handle = jit_lazy_compile(j, scope->name);
+
+      handle = region->handle;
+   }
+
+   if (handle == JIT_HANDLE_INVALID)
+      return false;
+
+   void *base = jit_try_get_frame_var(j, handle, tree_ident(decl));
+   if (base == NULL)
+      return false;
+
+   const ffi_dim_t *bounds = base + bp->offset;
+   for (int i = 0; i < ndims; i++) {
+      const int64_t left = bounds[i].left;
+      const int64_t right = ffi_array_right(left, bounds[i].length);
+
+      dims[i].left   = left;
+      dims[i].downto = ffi_array_dir(bounds[i].length) == RANGE_DOWNTO;
+      dims[i].length = dims[i].downto ? left - right + 1 : right - left + 1;
+      if (dims[i].length < 0)
+         dims[i].length = 0;
+   }
+
+   return true;
+}
+
+/*
+ * The bounds of the dimensions of an array type: those in `known` (of an
+ * object of the type, at run time), or evaluated in a region.  Returns the
+ * number of dimensions, -1 where the bounds cannot be told.
+ */
+static int array_dims(type_t type, c_abstractRegion *region,
+                      const net_dim_t *known, net_dim_t *dims)
+{
+   const int ndims = dimension_of(type);
+   if (ndims > NET_MAX_DIMS)
+      return -1;
+
+   if (known != NULL) {
+      for (int i = 0; i < ndims; i++)
+         dims[i] = known[i];
+      return ndims;
+   }
+   else if (type_is_unconstrained(type))
+      return -1;
+
+   for (int i = 0; i < ndims; i++) {
+      if (!eval_dim(range_of(type, i), region, &dims[i]))
+         return -1;
+   }
+
+   return ndims;
+}
+
+/*
+ * The number of scalars in an object of a type, where its bounds can be
+ * told (array_dims: `known` is for the type itself, not for the types of
+ * its elements); -1 where they cannot.
+ */
+static int64_t type_scalars(type_t type, c_abstractRegion *region,
+                            const net_dim_t *known)
+{
+   if (type_is_array(type)) {
+      net_dim_t dims[NET_MAX_DIMS];
+      const int ndims = array_dims(type, region, known, dims);
+      if (ndims < 0)
+         return -1;
+
+      int64_t total = 1;
+      for (int i = 0; i < ndims; i++)
+         total *= dims[i].length;
+
+      const int64_t each = type_scalars(type_elem(type), region, NULL);
+      return each < 0 ? -1 : total * each;
+   }
+   else if (type_is_record(type)) {
+      type_t base = type_base_recur(type);
+      int64_t total = 0;
+      const int nfields = type_fields(base);
+      for (int i = 0; i < nfields; i++) {
+         tree_t f = type_field(base, i);
+         const int64_t each =
+            type_scalars(record_field_type(type, base, f), region, NULL);
+         if (each < 0)
+            return -1;
+         total += each;
+      }
+      return total;
+   }
+   else if (type_is_scalar(type))
+      return 1;
+   else
+      return -1;
+}
+
+/*
+ * Append the indices of the element at a place among those of an array,
+ * the leftmost first and the last dimension running fastest: "(2)",
+ * "(1,0)".  Indices are numbers, of an enumeration the positions, as the
+ * names of nvc_vhpi_get_port_map have them.
+ */
+static bool format_indices(text_buf_t *tb, type_t type, int64_t pos,
+                           c_abstractRegion *region, const net_dim_t *known)
+{
+   net_dim_t dims[NET_MAX_DIMS];
+   const int ndims = array_dims(type, region, known, dims);
+   if (ndims < 0)
+      return false;
+
+   int64_t stride = 1;
+   for (int i = 0; i < ndims; i++)
+      stride *= dims[i].length;
+
+   if (pos < 0 || pos >= stride)
+      return false;
+
+   tb_append(tb, '(');
+   for (int i = 0; i < ndims; i++) {
+      stride /= dims[i].length;
+      if (i > 0)
+         tb_append(tb, ',');
+      tb_printf(tb, "%"PRIi64, dim_index(&dims[i], pos / stride));
+      pos %= stride;
+   }
+   tb_append(tb, ')');
+   return true;
+}
+
+// Append the slice of an array of one dimension that is `count` elements
+// from the place `pos`: "(7 downto 4)"
+static bool format_slice(text_buf_t *tb, type_t type, int64_t pos,
+                         int64_t count, c_abstractRegion *region,
+                         const net_dim_t *known)
+{
+   net_dim_t d[NET_MAX_DIMS];
+   if (array_dims(type, region, known, d) != 1
+       || pos < 0 || count < 1 || pos + count > d[0].length)
+      return false;
+
+   tb_printf(tb, "(%"PRIi64" %s %"PRIi64")", dim_index(&d[0], pos),
+             d[0].downto ? "downto" : "to", dim_index(&d[0], pos + count - 1));
+   return true;
+}
+
+/*
+ * Append what selects the part of `width` scalars at `off` of an object of
+ * an array type whose elements are scalars or such arrays: nothing for the
+ * whole of it, "(3)", "(1)(2)", "(7 downto 4)".  False where there is no
+ * name for the part or the bounds of the type cannot be told.
+ *
+ * `want` is the type of the actual that the part is.  All the scalars of
+ * an array of one element are the array and are its element: the part is
+ * the one of the actual's type.  `known` is as for array_dims.
+ */
+static bool format_part(text_buf_t *tb, type_t type, int64_t off,
+                        int64_t width, c_abstractRegion *region, type_t want,
+                        const net_dim_t *known)
+{
+   const int64_t total = type_scalars(type, region, known);
+   if (total < 0 || off < 0 || width <= 0 || off + width > total)
+      return false;
+
+   const bool whole = (off == 0 && width == total);
+   if (!type_is_array(type))
+      return whole;
+   else if (whole && type_eq(type, want))
+      return true;
+
+   type_t elem = type_elem(type);
+   const int64_t each = type_scalars(elem, region, NULL);
+   if (each <= 0)
+      return false;
+
+   const int64_t pos = off / each, rem = off % each;
+   if (rem + width <= each) {
+      // Inside one element
+      return format_indices(tb, type, pos, region, known)
+         && format_part(tb, elem, rem, width, region, want, NULL);
+   }
+   else if (whole)
+      return true;
+   else if (rem == 0 && width % each == 0) {
+      // A run of whole elements
+      return format_slice(tb, type, pos, width / each, region, known);
+   }
+   else
+      return false;
+}
+
+/*
+ * The part of a signal.  The places in it are the kernel's and the bounds
+ * are told here from the type: if the two do not agree on how many scalars
+ * the signal has, there is no name for the part.
+ */
+static bool format_signal_part(text_buf_t *tb, rt_signal_t *s, type_t type,
+                               int64_t off, int64_t width,
+                               c_abstractRegion *region, type_t want,
+                               const net_dim_t *known)
+{
+   return type_scalars(type, region, known) == signal_width(s)
+      && format_part(tb, type, off, width, region, want, known);
+}
+
+/*
+ * The same for an object that has a scope: a record, whose fields are
+ * signals and scopes below it, or an array of those, whose elements are
+ * scopes below it, all its dimensions and those of arrays in arrays in one
+ * row.  Appends ".F", "(2)", "(2).F(3)", "(1 to 2)".
+ */
+static bool format_scope_part(text_buf_t *tb, rt_scope_t *s, type_t type,
+                              int64_t off, int64_t width,
+                              c_abstractRegion *region, type_t want,
+                              const net_dim_t *known)
+{
+   const int64_t total = scope_scalars(s);
+   if (off < 0 || width <= 0 || off + width > total)
+      return false;
+
+   const bool whole = (off == 0 && width == total);
+   if (whole && type_eq(type, want))
+      return true;
+
+   if (s->kind == SCOPE_ARRAY && s->children.count == 0) {
+      // One signal for all the elements, and a scope for its resolution
+      return s->signals.count == 1
+         && format_signal_part(tb, s->signals.items[0], type, off, width,
+                               region, want, known);
+   }
+   else if (s->kind == SCOPE_ARRAY) {
+      const int64_t each = scope_scalars(s->children.items[0]);
+      if (each <= 0 || !type_is_array(type))
+         return false;
+
+      const int64_t pos = off / each, rem = off % each;
+      if (rem + width <= each) {
+         // Inside one element: its indices, at each level of an array of
+         // arrays
+         type_t t = type;
+         int64_t at = pos, inner = s->children.count;
+         for (const net_dim_t *k = known; type_is_array(t);
+              t = type_elem(t), k = NULL) {
+            net_dim_t dims[NET_MAX_DIMS];
+            const int ndims = array_dims(t, region, k, dims);
+            if (ndims < 0)
+               return false;
+
+            int64_t count = 1;
+            for (int d = 0; d < ndims; d++)
+               count *= dims[d].length;
+
+            if (count <= 0 || inner % count != 0)
+               return false;
+
+            inner /= count;
+            if (!format_indices(tb, t, at / inner, region, k))
+               return false;
+
+            at %= inner;
+         }
+
+         return inner == 1
+            && format_scope_part(tb, s->children.items[pos], t, rem, width,
+                                 region, want, NULL);
+      }
+      else if (whole)
+         return true;
+      else if (rem == 0 && width % each == 0
+               && !type_is_array(type_elem(type))) {
+         // A run of whole elements
+         return format_slice(tb, type, pos, width / each, region, known);
+      }
+      else
+         return false;
+   }
+   else if (type_is_record(type)) {
+      type_t base = type_base_recur(type);
+      int64_t before = 0;
+      const int nfields = type_fields(base);
+      for (int i = 0; i < nfields; i++) {
+         tree_t f = type_field(base, i);
+         type_t ft = record_field_type(type, base, f);
+         rt_signal_t *fs = scope_signal(s, f);
+         rt_scope_t *fc = fs == NULL ? child_scope(s, f) : NULL;
+         if (fs == NULL && fc == NULL)
+            return false;
+
+         const int64_t each =
+            fs != NULL ? signal_width(fs) : scope_scalars(fc);
+         if (off >= before + each) {
+            before += each;
+            continue;
+         }
+         else if (off - before + width > each)
+            return whole;   // More than one field: all of them, or no name
+
+         tb_append(tb, '.');
+         tb_istr(tb, tree_ident(f));
+
+         if (fs != NULL)
+            return format_signal_part(tb, fs, ft, off - before, width, region,
+                                      want, NULL);
+         else
+            return format_scope_part(tb, fc, ft, off - before, width, region,
+                                     want, NULL);
+      }
+
+      return false;
+   }
+   else
+      return false;
+}
+
+// A block statement or the block of a component: the ports of these stand
+// for what the block's port map connects them to
+static bool scope_ports_pass(rt_scope_t *s)
+{
+   if (s->kind != SCOPE_INSTANCE || s->where == NULL
+       || tree_kind(s->where) != T_BLOCK || tree_decls(s->where) == 0)
+      return false;
+
+   tree_t h = tree_decl(s->where, 0);
+   if (tree_kind(h) != T_HIER)
+      return false;
+
+   return tree_subkind(h) == T_BLOCK || tree_subkind(h) == T_COMPONENT;
+}
+
+/*
+ * What the kernel joined a port of an instance to: the signal that the
+ * part starts in, the scalar of it, and the scalars the part has; with it
+ * the object that the signal is, or is a part of: its declaration, the
+ * scope of a composite object (NULL for a signal that is all of the
+ * object) and the scope that declares it.
+ *
+ * The port is mapped whole to a name (port_mapped_whole), so where its
+ * first nexus is joined is where what it is mapped to starts; through a
+ * conversion that is of all of a port of one signal, all that the
+ * conversion is to.
+ *
+ * A port of a block statement, or of the block of a component, is followed
+ * to what that block's port map connects it to.  Where the block maps the
+ * port whole, a part of it is where the first nexus of its signal is
+ * joined, as far in as the part is into the signal (all of the port,
+ * through a conversion of all of it).  The nexus that the part itself
+ * starts at is not asked: one that is split off after a conversion inside
+ * the block has read the port keeps the conversion's outputs only.  Where
+ * the block maps the port in parts, a part within one signal is followed
+ * if what it is joined to follow each other outside (outer_run), and there
+ * each nexus has to be asked.  Where the part does not go
+ * through as one (the port is open, or mapped in parts to things apart, or
+ * through a conversion of a part) it ends there, and the block's port is
+ * the object, as a port of an entity always is.
+ *
+ * False if the port has no signal of its own (a port that is only read may
+ * be the very signal it is mapped to) or is not joined to a part of one
+ * signal outside the instance (it is open, or mapped through a conversion
+ * to a record).
+ */
+static bool port_joined_part(c_abstractRegion *r, tree_t port,
+                             net_part_t *part, tree_t *decl,
+                             rt_scope_t **top, rt_scope_t **owner)
+{
+   rt_model_t *m = vhpi_context()->model;
+   if (m == NULL || r->tree == NULL || tree_kind(r->tree) != T_BLOCK)
+      return false;
+
+   rt_scope_t *inst = r->scope ?: find_scope(m, r->tree);
+   if (inst == NULL)
+      return false;
+
+   // The port's own first signal, and how many scalars the port has
+   rt_signal_t *first = scope_signal(inst, port);
+   const bool one_signal = (first != NULL);
+   if (one_signal)
+      part->width = signal_width(first);
+   else {
+      rt_scope_t *sub = child_scope(inst, port);
+      if (sub == NULL || !composite_scope(sub))
+         return false;
+
+      first = scope_first_signal(sub, tree_type(port));
+      part->width = scope_scalars(sub);
+   }
+
+   if (first == NULL || part->width <= 0)
+      return false;
+
+   net_joint_t j;
+   if (!outer_joint(&(first->nexus), inst, &j))
+      return false;
+   else if (j.conv) {
+      if (!one_signal || j.own != part->width)
+         return false;
+
+      part->width = j.scalars;
+   }
+
+   part->signal = j.first->signal;
+   part->offset = j.first->offset / j.first->size;
+
+   // Every hop is to a scope further out
+   for (int hops = 0; hops < 1000; hops++) {
+      // The object that the signal is (a part of), and what declares it
+      *top = NULL;
+      *owner = part->signal->parent;
+      *decl = part->signal->where;
+      for (; *owner != NULL && composite_scope(*owner);
+           *owner = (*owner)->parent) {
+         *top = *owner;
+         *decl = (*owner)->where;
+      }
+
+      if (*owner == NULL || *decl == NULL)
+         return false;
+      else if (tree_kind(*decl) != T_PORT_DECL || !scope_ports_pass(*owner))
+         return true;
+
+      // On through the block's port map, if the part goes through as one
+      const int64_t in_signal = signal_width(part->signal);
+      rt_nexus_t *out = NULL;
+      int64_t skip = 0, width = part->width;
+      if (block_maps_whole((*owner)->where, *decl)) {
+         net_joint_t h;
+         const bool joined =
+            outer_joint(&(part->signal->nexus), *owner, &h);
+         if (joined && !h.conv) {
+            out = h.first;
+            skip = part->offset;
+         }
+         else if (joined && *top == NULL && part->offset == 0
+                  && part->width == in_signal && h.own == in_signal) {
+            out = h.first;
+            width = h.scalars;
+         }
+      }
+      else if (part->offset + part->width <= in_signal) {
+         rt_nexus_t *start = nexus_at(part->signal, part->offset);
+         if (start != NULL)
+            out = outer_run(start, part->width, *owner);
+      }
+
+      if (out == NULL)
+         return true;   // The part ends at the block's port
+
+      part->signal = out->signal;
+      part->offset = out->offset / out->size + skip;
+      part->width  = width;
+   }
+
+   return false;
+}
+
+// The package, or the instance of one, among the declarations of a block
+// that declares this
+static tree_t block_package_of(tree_t block, tree_t decl)
+{
+   const int ndecls = tree_decls(block);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(block, i);
+      if (tree_kind(d) != T_PACKAGE && tree_kind(d) != T_PACK_INST)
+         continue;
+
+      const int n = tree_decls(d);
+      for (int j = 0; j < n; j++) {
+         if (tree_decl(d, j) == decl)
+            return d;
+      }
+   }
+
+   return NULL;
+}
+
+// The region, among those around an instance, whose block a scope is of
+static c_abstractRegion *region_around(c_abstractRegion *r, rt_scope_t *scope)
+{
+   rt_model_t *m = vhpi_context()->model;
+
+   for (c_abstractRegion *it = r->UpperRegion; it != NULL;
+        it = it->UpperRegion) {
+      if (it->tree == NULL || tree_kind(it->tree) != T_BLOCK)
+         continue;
+      else if ((it->scope ?: find_scope(m, it->tree)) == scope)
+         return it;
+   }
+
+   return NULL;
+}
+
+/*
+ * The net that a port of an instance is on, as the kernel has it: appends
+ * the labels from the root instance down to the region that declares the
+ * object, each after a colon, then a colon, the object's name and what
+ * selects the part of it that the port is mapped to, as format_net_name
+ * does (":TOP:G(1):FEED(3)"), and a slice as "(7 downto 4)".
+ *
+ * A signal of an instance of a package that a region declares is named
+ * below that region, by the instance: ":TOP:U1:PI:BUS(2)".  A signal of a
+ * package of a library is in no region: it is named by its package, after
+ * an "@" as VHPI names such objects ("@WORK:PKG:BUS(2)"), and so is one net
+ * from wherever it is used.
+ *
+ * Returns false, with nothing appended, if the kernel joined the port to
+ * nothing (port_joined_part), if the object is neither of the regions
+ * around the instance nor of a package, or if there is no name for the
+ * part.  `want` is the type of the actual as it is written
+ * (port_mapped_whole).  If span is not NULL it is given the object (as a
+ * number), the place of the part in it and its width, in scalars.
+ */
+static bool format_kernel_net(text_buf_t *tb, c_abstractRegion *r,
+                              tree_t port, type_t want, uint64_t span[3])
+{
+   net_part_t part = {};
+   tree_t decl;
+   rt_scope_t *top, *owner;
+   if (!port_joined_part(r, port, &part, &decl, &top, &owner))
+      return false;
+
+   const size_t start = tb_len(tb);
+
+   c_abstractRegion *it = region_around(r, owner);
+   tree_t pack = NULL;
+   if (it != NULL) {
+      format_region_path(tb, it);
+
+      // The signals of an instance of a package are among those of the
+      // region that instantiates it
+      if (!region_declares(it, decl))
+         pack = block_package_of(it->tree, decl);
+
+      if (pack != NULL) {
+         tb_append(tb, ':');
+         tb_istr(tb, tree_ident(pack));
+      }
+   }
+   else if (owner->kind == SCOPE_PACKAGE) {
+      tb_append(tb, '@');
+      for (const char *p = istr(owner->name); *p != '\0'; p++)
+         tb_append(tb, *p == '.' ? ':' : *p);
+   }
+   else
+      return false;
+
+   tb_append(tb, ':');
+   tb_istr(tb, tree_ident(decl));
+
+   // The bounds of the object, where its type does not have them
+   net_dim_t dims[NET_MAX_DIMS];
+   const net_dim_t *known = object_dims(it, decl, pack, dims) ? dims : NULL;
+
+   type_t type = tree_type(decl);
+   int64_t before = 0;
+   bool ok;
+   if (top == NULL)
+      ok = format_signal_part(tb, part.signal, type, part.offset, part.width,
+                              it, want, known);
+   else
+      ok = scope_before(part.signal, top, &before)
+         && format_scope_part(tb, top, type, before + part.offset,
+                              part.width, it, want, known);
+
+   if (!ok) {
+      tb_trim(tb, start);
+      return false;
+   }
+
+   if (span != NULL) {
+      span[0] = (uintptr_t)(top != NULL ? (void *)top : (void *)part.signal);
+      span[1] = before + part.offset;
+      span[2] = part.width;
+   }
+
+   return true;
+}
+
+/*
+ * The nets of the ports of an instance (nvc_vhpi_get_port_map_nets), or,
+ * with `spans`, where in its object each net is that the kernel's joints
+ * name (nvc_vhpi_get_port_map_spans).
+ */
+static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
+                                      const char *who)
 {
    vhpi_clear_error();
 
@@ -5824,8 +6943,7 @@ const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
    c_abstractRegion *r = is_abstractRegion(obj);
    if (r == NULL || (obj->kind != vhpiCompInstStmtK
                      && obj->kind != vhpiRootInstK)) {
-      vhpi_error(vhpiError, &obj->loc,
-                 "nvc_vhpi_get_port_map_nets: not a component instance");
+      vhpi_error(vhpiError, &obj->loc, "%s: not a component instance", who);
       return NULL;
    }
 
@@ -5839,6 +6957,10 @@ const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
    else
       tb_rewind(tb);
 
+   static int check = -1;
+   if (check == -1)
+      check = getenv("NVC_PORT_NETS_CHECK") != NULL;
+
    for (int i = 0; i < nparams; i++) {
       tree_t map = tree_param(block, i);
       tree_t formal = port_map_formal(block, map);
@@ -5850,11 +6972,145 @@ const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
          tb_cat(tb, "?");
       tb_cat(tb, "=");
 
-      if (tree_has_value(map))
-         (void)format_net_name(tb, tree_value(map), r->UpperRegion, 0);
+      if (!tree_has_value(map))
+         continue;
+
+      const size_t start = tb_len(tb);
+      uint64_t span[3];
+      type_t want = NULL;
+      const bool joined = formal != NULL
+         && tree_kind(formal) == T_PORT_DECL
+         && (want = port_mapped_whole(map)) != NULL
+         && format_kernel_net(tb, r, formal, want, span);
+
+      if (spans) {
+         tb_trim(tb, start);
+         if (joined)
+            tb_printf(tb, "%"PRIx64",%"PRIu64",%"PRIu64,
+                      span[0], span[1], span[2]);
+         continue;
+      }
+
+      if (joined && !check)
+         continue;
+
+      LOCAL_TEXT_BUF named = tb_new();
+      bool exact = true;
+      const bool have =
+         format_net_name(named, tree_value(map), r->UpperRegion, 0, &exact);
+
+      if (!joined && have) {
+         if (!exact)
+            tb_append(tb, '~');
+         tb_cat(tb, tb_get(named));
+      }
+
+      if (check) {
+         const char *k = joined ? tb_get(tb) + start : "";
+         const char *t = have ? tb_get(named) : "";
+         if (joined && have && exact && strcmp(k, t) != 0) {
+            warnf("%s: port %s of %s is on %s by what the kernel joined "
+                  "and on %s by its port map's actual", who,
+                  istr(tree_ident(formal)), istr(tree_ident(block)), k, t);
+
+            // And into a file, for a run whose output is not kept
+            const char *file = getenv("NVC_PORT_NETS_CHECK");
+            FILE *f = file[0] == '/' ? fopen(file, "a") : NULL;
+            if (f != NULL) {
+               fprintf(f, "%s.%s kernel=%s named=%s\n",
+                       istr(tree_ident(block)), istr(tree_ident(formal)),
+                       k, t);
+               fclose(f);
+            }
+         }
+         else if (getenv("NVC_PORT_NETS_CHECK")[0] == '2')
+            fprintf(stderr, "#NETS %s.%s kernel=%s named=%s%s\n",
+                    istr(tree_ident(block)),
+                    formal != NULL ? istr(tree_ident(formal)) : "?",
+                    k, have && !exact ? "~" : "", t);
+      }
    }
 
    return (const vhpiCharT *)tb_get(tb);
+}
+
+/*
+ * NVC extension: the nets that the ports of an instance are on.
+ * Format: "formal1=net1;formal2=net2;...", the formals in the order and
+ * the spelling of nvc_vhpi_get_port_map.
+ *
+ * A net is the hierarchical name of the object that the actual stands
+ * for: the labels from the root instance down to the region that declares
+ * it, each after a colon, then a colon and the name of the object with
+ * what selects the part of it that is meant, e.g. ":TOP:G(1):FEED(3)",
+ * ":TOP:V(7 downto 4)".  The region is the architecture around the
+ * instance for a signal or a port of it, and the block statement or the
+ * generate statement that declares the signal otherwise: each iteration of
+ * a for-generate is a region of its own, so a signal declared in one is a
+ * different net in every iteration.  An alias and a port of a block
+ * statement are followed to what they stand for (a block's port that is
+ * mapped in parts to things apart, or is open, is itself the net of what
+ * is on it); a port of an entity is not followed, it is the net.  A signal
+ * of a package of a library is named by its package, "@WORK:PKG:BUS(2)";
+ * one of an instance of a package, below the region that declares the
+ * instance, ":TOP:U1:PI:BUS(2)".
+ *
+ * Where the port is mapped whole to a name, the net is what the kernel
+ * joined the port to when the design was elaborated (format_kernel_net):
+ * the part is then the one that is meant whatever the actual's indices and
+ * bounds are computed from, and one part has one name however it is
+ * written.  A conversion on the port or on the actual is no obstacle.
+ * Elsewhere, and where the kernel has no such joint (a port that is only
+ * read may be the very signal it is mapped to; a conversion to a record),
+ * the net is named from the actual as it is written (format_net_name), with
+ * the indices that can be evaluated without running the design.  If one
+ * cannot, the name does not say which part is meant: it is then given
+ * after a "~", the part spelled as nvc_vhpi_get_port_map spells it.
+ *
+ * The net is empty where it cannot be named in either way: the actual is
+ * open or an expression, or the kernel's joint leads to no one part of a
+ * signal with a name (a conversion to a record; bounds that cannot be
+ * told) and the actual as written does not either (a signal of a package,
+ * a part of an alias or of a block's port).
+ *
+ * Returns NULL if the handle is not an instance (a component instance or
+ * the root), if the instance has no ports, or on error.  The string is
+ * nvc's, and good until the next call of this or of
+ * nvc_vhpi_get_port_map_spans.
+ *
+ * With NVC_PORT_NETS_CHECK set in the environment, a net that the two ways
+ * name differently is reported as a warning (and appended to the file, if
+ * the variable names one by its full path; "2" prints the two names of
+ * every port).  They differ where one part is written in a way that is not
+ * the plainest (a slice that is all of a vector), and would where either
+ * way were wrong.
+ */
+DLLEXPORT
+const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
+{
+   return port_map_nets(inst_handle, false, "nvc_vhpi_get_port_map_nets");
+}
+
+/*
+ * NVC extension: where in its object the net of each port of an instance
+ * is, for the ports that nvc_vhpi_get_port_map_nets names by what the
+ * kernel joined them to.
+ * Format: "formal1=object,offset,width;formal2=...", the formals as
+ * nvc_vhpi_get_port_map_nets has them: the object as a number (in hex) that
+ * no other object has, and the part of it that the port is mapped to, the
+ * scalar it starts at and the scalars it has (decimal).  Empty for the
+ * other ports.
+ *
+ * Two nets whose parts overlap and are not the same part share scalars of
+ * one signal, which no name of a net shows.
+ *
+ * Returns NULL as nvc_vhpi_get_port_map_nets does.  The string is nvc's,
+ * and good until the next call of either.
+ */
+DLLEXPORT
+const vhpiCharT *nvc_vhpi_get_port_map_spans(vhpiHandleT inst_handle)
+{
+   return port_map_nets(inst_handle, true, "nvc_vhpi_get_port_map_spans");
 }
 
 /*
@@ -6074,6 +7330,125 @@ static int stitch_find_implicit(rt_scope_t *scope, tree_t decl,
 }
 
 /*
+ * The member of a net of switches, the signal that the net is, by the name
+ * of the net: the signal, the scalar of it that the net is (-1: a signal
+ * of one scalar, as it is), and its type.
+ */
+static bool stitch_member_named(const char *net_path, rt_signal_t **member,
+                                int32_t *elem, type_t *type)
+{
+   // Trailing "(N)" groups index one element of a vector net signal
+   // (per-bit strength nets key by the indexed port-map actual), or of
+   // a word of a memory of nets, "(W)(B)" (ivtest pr1703346: the
+   // memory's element nets were declined, so their strength drivers
+   // went through the VHDL resolution and read x).  Strip them for name
+   // resolution; the element offset passes to registration.
+   char nbase[512];
+   const char *np = net_path;
+   const size_t nl = strlen(np);
+   int64_t vidx[8];
+   int nidx = 0;
+   if (nl < sizeof(nbase)) {
+      size_t bl = nl;
+      while (bl >= 4 && np[bl - 1] == ')' && nidx < 8) {
+         size_t lp = bl - 1;
+         while (lp > 0 && np[lp] != '(')
+            lp--;
+         if (lp == 0 || np[lp] != '(')
+            break;
+         char *end = NULL;
+         const long v = strtol(np + lp + 1, &end, 10);
+         if (end == NULL || end != np + bl - 1 || v < 0)
+            break;
+         vidx[nidx++] = v;            // innermost first
+         bl = lp;
+      }
+      memcpy(nbase, np, bl);
+      nbase[bl] = '\0';
+   }
+   else
+      nbase[0] = '\0';
+
+   vhpiHandleT nh = vhpi_handle_by_name(nidx > 0 ? nbase : np, NULL);
+   if (nh == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 8); return false; }
+   c_vhpiObject *obj = from_handle(nh);
+   if (obj == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 9); return false; }
+   c_objDecl *decl = is_objDecl(obj);
+   if (decl == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 10); return false; }
+   rt_signal_t *sig = vhpi_get_signal_objDecl(decl);
+   if (sig == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 11); return false; }
+
+   if (nidx > 0) {
+      // The element's offset in the signal's storage (left to right,
+      // the outer index first): per index, its position in that
+      // dimension's range (high - v for downto, v - low for to) times
+      // the width of an element of that dimension.  The indices must
+      // reach a scalar element.
+      type_t t = tree_type(decl->decl.tree);
+      int64_t off = 0;
+      for (int k = nidx - 1; k >= 0; k--) {
+         // An unconstrained port has no range in its type (its member is
+         // found by what an end is joined to)
+         if (t == NULL || !type_is_array(t) || dimension_of(t) != 1
+             || type_is_unconstrained(t))
+            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 14); return false; }
+         tree_t r = range_of(t, 0);
+         int64_t low, high;
+         if (tree_subkind(r) == RANGE_EXPR || !folded_bounds(r, &low, &high))
+            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 15); return false; }
+         if (vidx[k] < low || vidx[k] > high)
+            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 13); return false; }
+         const int64_t pos = tree_subkind(r) == RANGE_DOWNTO
+            ? high - vidx[k] : vidx[k] - low;
+         t = type_elem(t);
+         off += pos * (int64_t)type_width(t);
+      }
+      if (type_width(t) != 1 || off >= (int64_t)signal_width(sig))
+         { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 16); return false; }
+      *elem = (int32_t)off;
+   }
+
+   *member = sig;
+   *type = tree_type(decl->decl.tree);
+   return true;
+}
+
+/*
+ * The same where the name does not lead to the signal (a field of a
+ * record, an element of an array of two dimensions): the signal that the
+ * kernel joined the port of one of the net's ends to.
+ */
+static bool stitch_member_joined(c_abstractRegion *r, ident_t port_id,
+                                 rt_signal_t **member, int32_t *elem,
+                                 type_t *type)
+{
+   tree_t block = r->tree, port = NULL;
+
+   const int nparams = tree_params(block);
+   for (int i = 0; i < nparams && port == NULL; i++) {
+      tree_t map = tree_param(block, i);
+      tree_t formal = port_map_formal(block, map);
+      if (formal != NULL && tree_ident(formal) == port_id
+          && tree_kind(formal) == T_PORT_DECL
+          && port_mapped_whole(map) != NULL)
+         port = formal;
+   }
+
+   net_part_t part = {};
+   tree_t decl;
+   rt_scope_t *top, *owner;
+   if (port == NULL
+       || !port_joined_part(r, port, &part, &decl, &top, &owner)
+       || part.width != 1)
+      return false;
+
+   *member = part.signal;
+   *elem = signal_width(part.signal) == 1 ? -1 : (int32_t)part.offset;
+   *type = tree_type(part.signal->where);
+   return true;
+}
+
+/*
  * NVC extension (#75): register a tran net's static endpoint sets with
  * the kernel net solver.  Per tran endpoint i: insts[i]/ports[i] name a
  * component-instance port whose IMPLICIT_DRIVER / IMPLICIT_OTHER
@@ -6094,6 +7469,8 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
    sig_shared_t *drv_ss[66*3], *oth_ss[66*3], *echo_ss[66];
    uint8_t dtypes[66], otypes[66];
    int n = 0;
+   c_abstractRegion *end_regions[66];
+   ident_t end_ports[66];
 
    for (int i = 0; i < nep; i++) {
       vhpiHandleT ih = vhpi_handle_by_name((const char *)inst_paths[i], NULL);
@@ -6117,6 +7494,9 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
       ident_t port_id = ident_new(port_upper);
       tree_t block = r->tree;
       const int ndecls = tree_decls(block);
+
+      end_regions[i] = r;
+      end_ports[i] = port_id;
 
       rt_signal_t *drv_f[3] = { NULL, NULL, NULL };
       rt_signal_t *oth_f[3] = { NULL, NULL, NULL };
@@ -6200,75 +7580,42 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
 
    int32_t member_elem = -1;
    if (net_path != NULL) {
-      // Trailing "(N)" groups index one element of a vector net signal
-      // (per-bit strength nets key by the indexed port-map actual), or of
-      // a word of a memory of nets, "(W)(B)" (ivtest pr1703346: the
-      // memory's element nets were declined, so their strength drivers
-      // went through the VHDL resolution and read x).  Strip them for name
-      // resolution; the element offset passes to registration.
-      char nbase[512];
-      const char *np = (const char *)net_path;
-      const size_t nl = strlen(np);
-      int64_t vidx[8];
-      int nidx = 0;
-      if (nl < sizeof(nbase)) {
-         size_t bl = nl;
-         while (bl >= 4 && np[bl - 1] == ')' && nidx < 8) {
-            size_t lp = bl - 1;
-            while (lp > 0 && np[lp] != '(')
-               lp--;
-            if (lp == 0 || np[lp] != '(')
-               break;
-            char *end = NULL;
-            const long v = strtol(np + lp + 1, &end, 10);
-            if (end == NULL || end != np + bl - 1 || v < 0)
-               break;
-            vidx[nidx++] = v;            // innermost first
-            bl = lp;
+      rt_signal_t *sig = NULL;
+      type_t mtype = NULL;
+      if (!stitch_member_named((const char *)net_path, &sig, &member_elem,
+                               &mtype)) {
+         // What the ports of the net's ends are joined to: of every end
+         // that is joined to a signal, to the same scalar of the same one.
+         // Ends that are not are on different wires, whatever put them on
+         // one net
+         sig = NULL;
+         for (int i = 0; i < nep; i++) {
+            rt_signal_t *s2;
+            int32_t e2;
+            type_t t2;
+            if (!stitch_member_joined(end_regions[i], end_ports[i], &s2,
+                                      &e2, &t2))
+               continue;
+            else if (sig == NULL) {
+               sig = s2;
+               member_elem = e2;
+               mtype = t2;
+            }
+            else if (s2 != sig || e2 != member_elem)
+               { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 18); return 0; }
          }
-         memcpy(nbase, np, bl);
-         nbase[bl] = '\0';
-      }
-      else
-         nbase[0] = '\0';
 
-      vhpiHandleT nh = vhpi_handle_by_name(nidx > 0 ? nbase : np, NULL);
-      if (nh == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 8); return 0; }
-      c_vhpiObject *obj = from_handle(nh);
-      if (obj == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 9); return 0; }
-      c_objDecl *decl = is_objDecl(obj);
-      if (decl == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 10); return 0; }
-      rt_signal_t *sig = vhpi_get_signal_objDecl(decl);
-      if (sig == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 11); return 0; }
-
-      if (nidx > 0) {
-         // The element's offset in the signal's storage (left to right,
-         // the outer index first): per index, its position in that
-         // dimension's range (high - v for downto, v - low for to) times
-         // the width of an element of that dimension.  The indices must
-         // reach a scalar element.
-         type_t t = tree_type(decl->decl.tree);
-         int64_t off = 0;
-         for (int k = nidx - 1; k >= 0; k--) {
-            if (t == NULL || !type_is_array(t) || dimension_of(t) != 1)
-               { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 14); return 0; }
-            tree_t r = range_of(t, 0);
-            int64_t low, high;
-            if (tree_subkind(r) == RANGE_EXPR || !folded_bounds(r, &low, &high))
-               { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 15); return 0; }
-            if (vidx[k] < low || vidx[k] > high)
-               { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 13); return 0; }
-            const int64_t pos = tree_subkind(r) == RANGE_DOWNTO
-               ? high - vidx[k] : vidx[k] - low;
-            t = type_elem(t);
-            off += pos * (int64_t)type_width(t);
-         }
-         if (type_width(t) != 1 || off >= (int64_t)signal_width(sig))
-            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 16); return 0; }
-         member_elem = (int32_t)off;
+         if (sig == NULL)
+            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 17); return 0; }
       }
 
-      const char *tname = type_pp(tree_type(decl->decl.tree));
+      // The kind of the member is that of its scalars, whatever a type
+      // of arrays of them is called
+      type_t scalar = mtype;
+      while (scalar != NULL && type_is_array(scalar))
+         scalar = type_elem(scalar);
+
+      const char *tname = scalar != NULL ? type_pp(scalar) : NULL;
       uint8_t t = 0;
       if (tname != NULL) {
          if (strstr(tname, "logic3ds") || strstr(tname, "LOGIC3DS"))
