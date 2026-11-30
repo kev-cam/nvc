@@ -555,6 +555,7 @@ typedef struct _vhpi_context {
    vhpiHandleListT  callbacks;
    mem_pool_t      *pool;
    vhpiObjectListT  recycle;
+   hash_t          *declsets;   // Region -> hset_t of its ports and decls
 } vhpi_context_t;
 
 static c_typeDecl *cached_typeDecl(type_t type, c_vhpiObject *obj);
@@ -5262,6 +5263,15 @@ void vhpi_context_free(vhpi_context_t *c)
       debugf("VHPI allocated %zu bytes in %zu pages", alloc, npages);
 #endif
 
+   if (c->declsets != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *value;
+      while (hash_iter(c->declsets, &it, &key, &value))
+         hset_free(value);
+      hash_free(c->declsets);
+   }
+
    hash_free(c->objcache);
    pool_free(c->pool);
    free(c->handles);
@@ -5507,6 +5517,32 @@ static void format_actual_name(text_buf_t *tb, tree_t actual,
 }
 
 /*
+ * The port that an element of a port map is for, or NULL if it cannot be
+ * told.  A conversion on the formal (as in real(p) => s) is looked through.
+ */
+static tree_t port_map_formal(tree_t block, tree_t map)
+{
+   if (tree_subkind(map) != P_NAMED)
+      return tree_port(block, tree_pos(map));
+
+   tree_t name = tree_name(map);
+   switch (tree_kind(name)) {
+   case T_TYPE_CONV:
+   case T_CONV_FUNC:
+      name = tree_value(name);
+      break;
+   default:
+      break;
+   }
+
+   tree_t ref = name_to_ref(name);
+   if (ref == NULL || !tree_has_ref(ref))
+      return NULL;
+
+   return tree_ref(ref);
+}
+
+/*
  * NVC extension: get port map actual signal names for a component instance.
  * Format: "formal1=actual1;formal2=actual2;..."
  *
@@ -5544,14 +5580,13 @@ const vhpiCharT *nvc_vhpi_get_port_map(vhpiHandleT inst_handle)
       tree_t map = tree_param(block, i);
 
       // Get formal port name
-      tree_t formal;
-      if (tree_subkind(map) == P_NAMED)
-         formal = tree_ref(name_to_ref(tree_name(map)));
-      else
-         formal = tree_port(block, tree_pos(map));
+      tree_t formal = port_map_formal(block, map);
 
       if (i > 0) tb_cat(tb, ";");
-      tb_istr(tb, tree_ident(formal));
+      if (formal != NULL)
+         tb_istr(tb, tree_ident(formal));
+      else
+         tb_cat(tb, "?");
       tb_cat(tb, "=");
 
       // Get actual signal expression
@@ -5572,6 +5607,254 @@ const vhpiCharT *nvc_vhpi_get_port_map(vhpiHandleT inst_handle)
    result_buf[len] = '\0';
 
    return (const vhpiCharT *)result_buf;
+}
+
+/*
+ * The declaration named by the prefix of a port map actual, a conversion on
+ * the actual looked through, or NULL when it names none here: open, a
+ * literal, an expression, an external name.
+ */
+static tree_t actual_prefix_decl(tree_t actual)
+{
+   for (;;) {
+      switch (tree_kind(actual)) {
+      case T_REF:
+         return tree_has_ref(actual) ? tree_ref(actual) : NULL;
+      case T_ARRAY_REF:
+      case T_ARRAY_SLICE:
+      case T_RECORD_REF:
+      case T_TYPE_CONV:
+      case T_CONV_FUNC:
+         actual = tree_value(actual);
+         break;
+      default:
+         return NULL;
+      }
+   }
+}
+
+/*
+ * Is decl one of the ports or declarations of this region's block?  The
+ * elaborated block of a region holds the very declarations that the names
+ * in it refer to, so this is a test of identity, not of spelling.  The set
+ * is kept: one region may hold a great many instances.
+ */
+static bool region_declares(c_abstractRegion *r, tree_t decl)
+{
+   tree_t b = r->tree;
+   if (b == NULL || tree_kind(b) != T_BLOCK)
+      return false;
+
+   vhpi_context_t *c = vhpi_context();
+   if (c->declsets == NULL)
+      c->declsets = hash_new(64);
+
+   hset_t *set = hash_get(c->declsets, r);
+   if (set == NULL) {
+      const int nports = tree_ports(b);
+      const int ndecls = tree_decls(b);
+
+      set = hset_new(MAX(nports + ndecls, 16));
+      for (int i = 0; i < nports; i++)
+         hset_insert(set, tree_port(b, i));
+      for (int i = 0; i < ndecls; i++)
+         hset_insert(set, tree_decl(b, i));
+
+      hash_put(c->declsets, r, set);
+   }
+
+   return hset_contains(set, decl);
+}
+
+/*
+ * The labels from the root instance down to a region, each after a colon:
+ * ":TOP:G(1):U2".
+ */
+static void format_region_path(text_buf_t *tb, c_abstractRegion *r)
+{
+   if (r->UpperRegion != NULL)
+      format_region_path(tb, r->UpperRegion);
+
+   tb_printf(tb, ":%s", (const char *)vhpi_get_case_name(&(r->object)));
+}
+
+/*
+ * A name with no slice and no conversion in it, down to a plain reference:
+ * the name itself, or NULL.
+ */
+static tree_t plain_name(tree_t name)
+{
+   for (tree_t t = name;;) {
+      switch (tree_kind(t)) {
+      case T_REF:
+         return tree_has_ref(t) ? name : NULL;
+      case T_ARRAY_REF:
+      case T_RECORD_REF:
+         t = tree_value(t);
+         break;
+      default:
+         return NULL;
+      }
+   }
+}
+
+/*
+ * What a port of a block statement is mapped to, when the whole port is
+ * mapped at once to a plain name: that name, or NULL (the port is open,
+ * mapped in parts, through a conversion, or to an expression).
+ */
+static tree_t block_port_actual(tree_t block, tree_t port)
+{
+   tree_t found = NULL;
+
+   const int nparams = tree_params(block);
+   for (int i = 0; i < nparams; i++) {
+      tree_t map = tree_param(block, i);
+      if (port_map_formal(block, map) != port)
+         continue;
+      else if (found != NULL)
+         return NULL;
+      else if (tree_subkind(map) == P_NAMED
+               && tree_kind(tree_name(map)) != T_REF)
+         return NULL;
+      else if (!tree_has_value(map))
+         return NULL;
+
+      found = tree_value(map);
+   }
+
+   return found != NULL ? plain_name(found) : NULL;
+}
+
+/*
+ * Append the hierarchical name of the object that an actual, written in
+ * the region `from`, stands for: the labels from the root instance down to
+ * the region that declares it, each after a colon, then a colon and the
+ * name as nvc_vhpi_get_port_map spells it: ":TOP:G(1):FEED(3)".
+ *
+ * Two kinds of name stand for an object declared elsewhere and are followed
+ * to it: an alias, to the name it is an alias of, and a port of a block
+ * statement, to what the block's port map connects it to.  Each only where
+ * the whole of it is meant and it stands for a plain name.
+ *
+ * Returns false, with nothing appended, where the net cannot be named this
+ * way: the actual is no name (open, an expression), its object is not of
+ * the regions around (a signal of a package), or it is an alias or a block
+ * port that is not followed.
+ */
+static bool format_net_name(text_buf_t *tb, tree_t actual,
+                            c_abstractRegion *from, int depth)
+{
+   tree_t decl = actual_prefix_decl(actual);
+   if (decl == NULL || depth > 16)
+      return false;
+
+   for (c_abstractRegion *it = from; it != NULL; it = it->UpperRegion) {
+      if (!region_declares(it, decl))
+         continue;
+
+      if (tree_kind(decl) == T_ALIAS) {
+         if (tree_kind(actual) != T_REF || !tree_has_value(decl))
+            return false;
+
+         tree_t name = plain_name(tree_value(decl));
+         if (name == NULL)
+            return false;
+
+         return format_net_name(tb, name, it, depth + 1);
+      }
+      else if (it->object.kind == vhpiBlockStmtK
+               && tree_kind(decl) == T_PORT_DECL) {
+         if (tree_kind(actual) != T_REF)
+            return false;
+
+         tree_t name = block_port_actual(it->tree, decl);
+         if (name == NULL)
+            return false;
+
+         // Written in the block's header, in sight of the block's generics
+         return format_net_name(tb, name, it, depth + 1);
+      }
+
+      format_region_path(tb, it);
+      tb_cat(tb, ":");
+      format_actual_name(tb, actual, from);
+      return true;
+   }
+
+   return false;
+}
+
+/*
+ * NVC extension: the nets that the ports of an instance are on.
+ * Format: "formal1=net1;formal2=net2;...", the formals in the order and
+ * the spelling of nvc_vhpi_get_port_map.
+ *
+ * A net is the hierarchical name of the object that the actual stands
+ * for: the labels from the root instance down to the region that declares
+ * it, each after a colon, then a colon and the name as
+ * nvc_vhpi_get_port_map spells it, e.g. ":TOP:G(1):FEED(3)".  The region
+ * is the architecture around the instance for a signal or a port of it,
+ * and the block statement or the generate statement that declares the
+ * signal otherwise: each iteration of a for-generate is a region of its
+ * own, so a signal declared in one is a different net in every iteration.
+ * An alias is followed to the name it is an alias of, and a port of a block
+ * statement to what the block's port map connects it to, where the whole of
+ * it is meant and it stands for a plain name; a port of an entity is not
+ * followed, it is the net.
+ *
+ * The net is empty where it cannot be named this way: the actual is open
+ * or an expression, its object is a signal of a package, or it is an alias
+ * or a block's port that is not followed (a part of it is meant, it is
+ * mapped in parts or through a conversion, or it is open).  nvc_vhpi_get_
+ * port_map still gives the actual's spelling then.
+ *
+ * Returns NULL if the handle is not an instance (a component instance or
+ * the root), if the instance has no ports, or on error.  The string is
+ * nvc's, and good until the next call.
+ */
+DLLEXPORT
+const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
+{
+   vhpi_clear_error();
+
+   c_vhpiObject *obj = from_handle(inst_handle);
+   if (obj == NULL) return NULL;
+
+   c_abstractRegion *r = is_abstractRegion(obj);
+   if (r == NULL || (obj->kind != vhpiCompInstStmtK
+                     && obj->kind != vhpiRootInstK)) {
+      vhpi_error(vhpiError, &obj->loc,
+                 "nvc_vhpi_get_port_map_nets: not a component instance");
+      return NULL;
+   }
+
+   tree_t block = r->tree;
+   const int nparams = tree_params(block);
+   if (nparams == 0) return NULL;
+
+   static text_buf_t *tb = NULL;
+   if (tb == NULL)
+      tb = tb_new();
+   else
+      tb_rewind(tb);
+
+   for (int i = 0; i < nparams; i++) {
+      tree_t map = tree_param(block, i);
+      tree_t formal = port_map_formal(block, map);
+
+      if (i > 0) tb_cat(tb, ";");
+      if (formal != NULL)
+         tb_istr(tb, tree_ident(formal));
+      else
+         tb_cat(tb, "?");
+      tb_cat(tb, "=");
+
+      if (tree_has_value(map))
+         (void)format_net_name(tb, tree_value(map), r->UpperRegion, 0);
+   }
+
+   return (const vhpiCharT *)tb_get(tb);
 }
 
 /*

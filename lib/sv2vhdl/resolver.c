@@ -252,6 +252,34 @@ static void get_type_attrs(vhpiHandleT inst, const char *port_name,
         safe_copy(buf, (const char *)a, len);
 }
 
+/*
+ * The net each port of an instance is on, through the nvc extension
+ * nvc_vhpi_get_port_map_nets: "FORMAL=:TOP:G(1):FEED;...", the hierarchical
+ * name of the signal that the port's actual stands for, by the region that
+ * declares it.  A signal declared in a generate or a block statement is a
+ * net of that region, and a different one in each iteration of a
+ * for-generate; an alias and a block statement's port are followed to the
+ * signal they stand for.
+ * Looked up at run time: an nvc without the extension gives NULL, and every
+ * actual is then taken for a signal of the architecture around the instance.
+ */
+static const char *get_port_map_nets(vhpiHandleT inst)
+{
+    typedef const vhpiCharT *(*fn_t)(vhpiHandleT);
+    static fn_t fn = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        fn = (fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_get_port_map_nets");
+        if (fn == NULL)
+            resolver_printf("resolver: WARNING - this nvc does not say where "
+                            "a port map's actual is declared: a signal "
+                            "declared in a generate or block statement is "
+                            "taken for one of the architecture around it");
+    }
+    return fn ? (const char *)fn(inst) : NULL;
+}
+
 /* A pin whose 'driver type carries a RESOLUTION attribute */
 static int port_type_resolved(vhpiHandleT inst, const char *port_name)
 {
@@ -434,8 +462,14 @@ static void get_type_info(vhpiHandleT sig, char *sig_type_buf, size_t stbufsz,
  * path_prefix is the accumulated hierarchical ename path, e.g.
  * ".test_tran_str.gen_chain(1)"
  *
- * sig_prefix is the ename path of the scope where the actual signals
- * are declared (the enclosing architecture), e.g. ".test_tran_str"
+ * A net is named by the signal that the pin's actual stands for, where it
+ * is declared: nvc says which that is (get_port_map_nets), a signal of the
+ * architecture or of a generate or block statement between it and the
+ * instance.  Where nvc names none (a signal of a package, a part of an
+ * alias or of a block's port), the actual is known by its spelling and
+ * sig_prefix, the ename path of the enclosing architecture (e.g.
+ * ".test_tran_str"), as every actual once was.
+ * A pin left open is a net of its own, "<instance>.<port>.open".
  */
 static void scan_instances(vhpiHandleT region, const char *path_prefix,
                            const char *sig_prefix)
@@ -496,6 +530,9 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
         indent();
         resolver_printf("    portmap: %s", (const char *)portmap);
 
+        /* The net of each port (NULL: an nvc that cannot say) */
+        const char *nets = get_port_map_nets(inst);
+
         /* Scan inout ports, using port map to identify actual signals */
         vhpiHandleT piter = vhpi_iterator(vhpiPortDecls, inst);
         if (!piter) {
@@ -550,15 +587,31 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
                 continue;
             }
 
+            /* A pin left open is a net of its own (one end): its actual
+             * is no signal, and the open pins of an architecture share
+             * nothing */
+            const int is_open = strcmp(actual, "OPEN") == 0;
+
             /* Lowercase the actual signal name */
             for (char *c = actual; *c; c++)
                 *c = tolower((unsigned char)*c);
 
-            /* Build net name: sig_prefix + "." + actual_signal
-             * e.g. ".test_tran_str.ac(2)" */
+            /* Build net name: the signal the actual stands for, as nvc
+             * names it, e.g. ".test_tran_str.ac(2)" for a signal of the
+             * architecture, ".top.g(1).feed" for one declared in an
+             * iteration of a generate; else sig_prefix + "." + actual */
+            char net_full[MAX_NAME];
             char net_name[MAX_NAME];
-            snprintf(net_name, sizeof(net_name), "%s.%s",
-                     sig_prefix, actual);
+            if (is_open)
+                snprintf(net_name, sizeof(net_name), "%s.%s.open",
+                         inst_ename, port_lower);
+            else if (nets && portmap_lookup(nets, port_name,
+                                            net_full, sizeof(net_full))
+                     && net_full[0] != '\0')
+                vhpi_to_ename(net_full, net_name, sizeof(net_name));
+            else
+                snprintf(net_name, sizeof(net_name), "%s.%s",
+                         sig_prefix, actual);
 
             /* External name paths for implicit signals:
              * .top.inst.port.driver and .top.inst.port.other */
@@ -601,8 +654,9 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
 /*
  * Walk the hierarchy recursively.
  * path_prefix: accumulated ename of this region (e.g. ".test.gen(1)")
- * sig_prefix:  ename of the scope where actual port-map signals live
- *              (typically the enclosing architecture, e.g. ".test")
+ * sig_prefix:  ename of the enclosing architecture (e.g. ".test"): where
+ *              an actual of a port map is taken to be declared when nvc
+ *              does not name its net (see scan_instances)
  */
 static void walk_hierarchy(vhpiHandleT region, const char *path_prefix,
                            const char *sig_prefix)
@@ -628,10 +682,11 @@ static void walk_hierarchy(vhpiHandleT region, const char *path_prefix,
             snprintf(sub_path, sizeof(sub_path), "%s.%s",
                      path_prefix, sub_lower);
 
-            /* Determine sig_prefix for the sub-region.
-             * For generate blocks and block statements, actual signals
-             * in port maps still reference the enclosing architecture,
-             * so sig_prefix stays the same.
+            /* Determine sig_prefix for the sub-region: the enclosing
+             * architecture.  Generate and block statements are regions
+             * of the same architecture, so sig_prefix stays the same
+             * (a signal they declare themselves is told apart by the
+             * name nvc gives its net, in scan_instances).
              * For component instances (entity architectures), the
              * sig_prefix becomes the instance path. */
             vhpiIntT kind = vhpi_get(vhpiKindP, sub);
