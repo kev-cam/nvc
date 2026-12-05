@@ -24,6 +24,7 @@
 typedef enum {
    WATCH_EVENT,
    WATCH_POSTPONED,
+   WATCH_INLINE,      // Called at the event itself, inside the kernel
 } watch_kind_t;
 
 typedef enum {
@@ -65,6 +66,38 @@ void watch_free(rt_model_t *m, rt_watch_t *w);
 void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,
                         void *user);
 rt_watch_t *model_set_event_cb(rt_model_t *m, rt_signal_t *s, rt_watch_t *w);
+
+// Net taps: receive-only debug ends of a net (a waveform viewer attached
+// to a running simulation).  A tap contributes nothing to the net, so no
+// resolution has to know about it and it can come and go during a run.
+// It is one more receiver, called in line:
+//
+//   tap_signal  an event on the signal, as a waiter on it that is called
+//               at the event (WATCH_INLINE) instead of queued: what a
+//               resolver deposits to the 'other or the 'receiver of a
+//               port, what the net solver hands an endpoint, or any other
+//               change of the signal.  Value: the signal's.
+//   tap_net     the net solver's result for the whole net that the signal
+//               is the member, a 'driver or an 'other of (elem: the
+//               element of a vector member, or -1).  Value: 4 bytes,
+//               { std_ulogic position, l3ds value, strength, flags }.
+//               NULL if the solver has no such net.
+//
+// The function is called once when the tap is attached, with the value
+// then, and after that each time the value changes.  It runs inside the
+// kernel, on the thread that made the change, and may only look: no
+// signal may be driven, deposited to or forced from it, and no tap
+// attached or freed.  Taps are attached and freed from the simulation
+// thread between events (a callback).
+typedef struct _rt_tap rt_tap_t;
+typedef void (*rt_tap_fn_t)(void *user, uint64_t now, unsigned delta,
+                            const void *value, size_t size);
+
+rt_tap_t *tap_signal(rt_model_t *m, rt_signal_t *s, rt_tap_fn_t fn,
+                     void *user);
+rt_tap_t *tap_net(rt_model_t *m, rt_signal_t *s, int elem, rt_tap_fn_t fn,
+                  void *user);
+void tap_free(rt_model_t *m, rt_tap_t *t);
 
 // #75 kernel net solver registration (called via the VHPI extension).
 // A net may have several members: its signal, and the ports on the way to

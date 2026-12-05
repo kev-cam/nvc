@@ -145,6 +145,10 @@
   nvc_vhpi_get_driver_type_attrs;
   nvc_vhpi_sched_watch;
   nvc_vhpi_sched_flush;
+  nvc_vhpi_tap_signal;
+  nvc_vhpi_tap_implicit;
+  nvc_vhpi_tap_net;
+  nvc_vhpi_untap;
 
   # Exported by VPI (IEEE 1364 standard)
   vpi_chk_error;

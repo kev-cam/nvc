@@ -978,6 +978,48 @@ the start.
   not reach the signal -- and a port of mode `in` reads `'U'`.  Only a port
   of mode `inout` reads the signal, in its own kind.
 
+## Net Taps: attaching a viewer to a running simulation
+
+A tap is a receive-only debug end of a net: a waveform viewer, or any
+plugin, that listens to a net of a simulation that is running, without the
+simulation writing a file.  It contributes nothing to the net, so no
+resolver has to know about it, and it can be attached and removed at any
+time during the run.
+
+A tap is one more receiver, called in line:
+
+- **On a signal** (`tap_signal`) it is a waiter on the signal, like a
+  process that reads it, but one that is called at the event itself and not
+  queued for later in the cycle (`WATCH_INLINE` in `rt/model.h`).  It hears
+  what resolver code deposits to the `'other` or `'receiver` of a port, the
+  view the kernel's net solver hands an endpoint, and any other change of
+  the signal.  A signal without a tap pays nothing: the tap is an entry in
+  the kernel's own list of who waits on the signal.  The `'driver` and
+  `'other` of the ends of a switch that the solver passes values through
+  are not kept up (see Switches): a tap on one hears its value at the
+  start and nothing after.  Tap the net instead.
+- **On a net of the kernel's net solver** (`tap_net`), which may have no
+  signal of its own, it hears the solver's result for the whole net, as
+  `{ std_ulogic position, l3ds value, strength, flags }`.  A net without a
+  tap pays one test per update of its views.
+
+The function is called once when the tap is attached, with the value then,
+and after that with each new value: `fn(user, time in fs, delta, value,
+size in bytes)`.  It runs inside the kernel and may only look.
+
+Plugins use the VHPI extension (`src/vhpi/vhpi-model.c`):
+
+| function | listens to |
+|----------|------------|
+| `nvc_vhpi_tap_signal(handle, fn, user)` | a signal |
+| `nvc_vhpi_tap_implicit(inst, port, which, field, fn, user)` | the `'driver` (0), `'other` (1) or `'receiver` (2) of the port of an instance; `field` names the field of a record type (each field is a signal) |
+| `nvc_vhpi_tap_net(handle, elem, inst, port, fn, user)` | the solver's net of a member signal (or of one element of a vector), or the one the port of an instance is an end of |
+| `nvc_vhpi_untap(tap)` | removes a tap |
+
+Tests: `tap1` (a plain signal), `tap2` (a net resolved by generated
+resolver code, with a real field, and nets of the kernel's solver); what
+is checked is in `test/vhpi/tap1.c`.
+
 ## STD_MX Mode Behavioral Changes
 
 When `--std=2040` is active:

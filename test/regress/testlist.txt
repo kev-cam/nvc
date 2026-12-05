@@ -1286,3 +1286,5 @@ mxport2         normal,2040
 mxconv1         normal,2008
 mxshort1        normal,vhpi,2040
 mxshort2        normal,vhpi,2008
+tap1            normal,vhpi,2040
+tap2            shell

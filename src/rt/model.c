@@ -17142,6 +17142,19 @@ static void wake_stitch(rt_model_t *m, rt_wakeable_t *obj)
    set_pending(m, obj);
 }
 
+// WATCH_INLINE: the function is called here, at the event, and not queued
+// for later in the cycle.  The value that made the event is in the
+// signal by now (a banked deposit wakes when the flip publishes it).  The
+// function runs inside the kernel and may only look.
+static void wake_watch_inline(rt_model_t *m, rt_wakeable_t *obj)
+{
+   rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+   TRACE("in-line value change callback %p %s", w,
+         debug_symbol_name(w->fn));
+
+   (*w->fn)(m->now, w->signals[0], w, w->user_data);
+}
+
 static void wake_transfer(rt_model_t *m, rt_wakeable_t *obj)
 {
    rt_transfer_t *t = container_of(obj, rt_transfer_t, wakeable);
@@ -17190,6 +17203,9 @@ static const wakeable_vtable_t wakeable_implicit_vt = { .wake = wake_implicit };
 static const wakeable_vtable_t wakeable_watch_vt    = { .wake = wake_watch };
 static const wakeable_vtable_t wakeable_stitch_vt   = { .wake = wake_stitch };
 static const wakeable_vtable_t wakeable_transfer_vt = { .wake = wake_transfer };
+static const wakeable_vtable_t wakeable_watch_inline_vt = {
+   .wake = wake_watch_inline
+};
 static const wakeable_vtable_t wakeable_trigger_vt  = { .wake = wake_trigger };
 static const wakeable_vtable_t wakeable_assign_vt   = { .wake = wake_assign };
 
@@ -20532,6 +20548,8 @@ rt_watch_t *watch_new(rt_model_t *m, sig_event_fn_t fn, void *user,
    w->num_slots = slots;
 
    wakeable_set_kind(&w->wakeable, W_WATCH);
+   if (kind == WATCH_INLINE)
+      w->wakeable.vtable = &wakeable_watch_inline_vt;   // Same kind, own wake
    w->wakeable.postponed = (kind == WATCH_POSTPONED);
    w->wakeable.pending   = false;
    w->wakeable.delayed   = false;
@@ -21970,6 +21988,7 @@ typedef struct _rt_stitch_net {
    int            count;       // (stitch_runaway)
    stitch_scnt_t  cnt[32];     // per strength level
    uint32_t       n_supply_pwr;
+   rt_tap_t      *taps;        // net taps (tap_net): receive-only debug ends
    stitch_ep_t    ep[];
 } rt_stitch_net_t;
 
@@ -22909,6 +22928,158 @@ static void stitch_settle(rt_model_t *m)
    }
 }
 
+// ===== Net taps ==========================================================
+//
+// A tap is a receive-only debug end of a net: a waveform viewer attached
+// to a running simulation.  It contributes nothing, so no resolution has
+// to know about it and it can come and go during a run.  It is one more
+// receiver of the net, called in line:
+//
+//  - on a signal, a waiter on it like any process that reads it, whose
+//    wake is the call itself (WATCH_INLINE): the kernel's own receiver
+//    list, so nothing is added to the paths that deliver values and a
+//    signal without a tap pays nothing;
+//  - on a net of the net solver, which may have no signal of its own, a
+//    list on the net that stitch_update_views tests for.
+
+struct _rt_tap {
+   rt_tap_t        *chain;      // tap_net: next tap of the same net
+   rt_tap_fn_t      fn;
+   void            *user;
+   rt_watch_t      *watch;      // tap_signal: the in-line waiter
+   rt_stitch_net_t *net;        // tap_net: the solver's net
+   size_t           size;       // bytes of a value
+   bool             seen;       // last[] is the value last passed on
+   uint8_t          last[];
+};
+
+static __thread int tap_depth = 0;   // inside a tap's function
+
+static void tap_call(rt_model_t *m, rt_tap_t *t, const void *value)
+{
+   if (t->seen && memcmp(t->last, value, t->size) == 0)
+      return;
+
+   memcpy(t->last, value, t->size);
+   t->seen = true;
+
+   tap_depth++;
+   (*t->fn)(t->user, m->now, m->iteration < 0 ? 0 : m->iteration, value,
+            t->size);
+   tap_depth--;
+}
+
+static void tap_signal_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
+                          void *user)
+{
+   tap_call(get_model(), user, s->shared.data);
+}
+
+static void stitch_tap_value(rt_stitch_net_t *net, uint8_t out[4])
+{
+   stitch_ctr_t v = stitch_resolve(net, NULL);
+   uint8_t std[8];
+   size_t sz;
+   stitch_encode(STITCH_STD, &v, std, &sz);
+   out[0] = std[0];
+   out[1] = v.val;
+   out[2] = v.str;
+   out[3] = v.flags;
+}
+
+// The solver has new views for a net with taps
+__attribute__((noinline, cold))
+static void tap_deliver_net(rt_model_t *m, rt_stitch_net_t *net)
+{
+   uint8_t value[4];
+   stitch_tap_value(net, value);
+
+   for (rt_tap_t *t = net->taps; t != NULL; t = t->chain)
+      tap_call(m, t, value);
+}
+
+static rt_tap_t *tap_new(rt_tap_fn_t fn, void *user, size_t size)
+{
+   if (tap_depth > 0)
+      fatal_trace("net tap attached from inside a tap");
+
+   rt_tap_t *t = xcalloc_flex(sizeof(rt_tap_t), size, 1);
+   t->fn   = fn;
+   t->user = user;
+   t->size = size;
+   return t;
+}
+
+rt_tap_t *tap_signal(rt_model_t *m, rt_signal_t *s, rt_tap_fn_t fn,
+                     void *user)
+{
+   rt_tap_t *t = tap_new(fn, user, s->shared.size);
+   t->watch = watch_new(m, tap_signal_cb, t, WATCH_INLINE, 1);
+   model_set_event_cb(m, s, t->watch);
+
+   tap_call(m, t, s->shared.data);
+   return t;
+}
+
+rt_tap_t *tap_net(rt_model_t *m, rt_signal_t *s, int elem, rt_tap_fn_t fn,
+                  void *user)
+{
+   rt_stitch_net_t *net = NULL;
+   for (rt_stitch_net_t *it = g_stitch_nets; it && !net; it = it->chain) {
+      for (int i = 0; i < it->nep && net == NULL; i++) {
+         const stitch_ep_t *ep = &(it->ep[i]);
+         if (ep->is_member) {
+            // One net for each element of a vector member
+            if (ep->drv[0] == s
+                && (elem < 0 || ep->mnex == NULL || ep->mnex->size == 0
+                    || ep->mnex->offset / ep->mnex->size == elem))
+               net = it;
+         }
+         else {
+            for (int f = 0; f < 3; f++) {
+               if (ep->drv[f] == s || ep->other[f] == s)
+                  net = it;
+            }
+         }
+      }
+   }
+
+   if (net == NULL)
+      return NULL;
+
+   rt_tap_t *t = tap_new(fn, user, 4);
+   t->net = net;
+
+   // Last in the list: taps are called in the order they were attached
+   rt_tap_t **tail = &(net->taps);
+   while (*tail != NULL)
+      tail = &((*tail)->chain);
+   *tail = t;
+
+   uint8_t value[4];
+   stitch_tap_value(net, value);
+   tap_call(m, t, value);
+   return t;
+}
+
+void tap_free(rt_model_t *m, rt_tap_t *t)
+{
+   if (tap_depth > 0)
+      fatal_trace("net tap freed from inside a tap");
+
+   if (t->net != NULL) {
+      rt_tap_t **p = &(t->net->taps);
+      for (; *p != NULL && *p != t; p = &((*p)->chain))
+         ;
+      assert(*p == t);
+      *p = t->chain;
+   }
+   else
+      watch_free(m, t->watch);
+
+   free(t);
+}
+
 // Deposit an output value to a view signal if it changed (index-
 // addressed wakeup: only this signal's pending list is notified)
 static void stitch_put(rt_model_t *m, rt_signal_t *s, const uint8_t *val,
@@ -22974,6 +23145,10 @@ static void stitch_write_views(rt_model_t *m, rt_stitch_net_t *net)
       else
          stitch_put(m, ep->other[0], buf, sz);
    }
+
+   // The net as a whole, for a net tap (a receive-only end: excludes none)
+   if (unlikely(net->taps != NULL))
+      tap_deliver_net(m, net);
 }
 
 // Is a net written without end in one cycle?  A ring without a delay --

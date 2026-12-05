@@ -8724,6 +8724,190 @@ int nvc_vhpi_stitch_net_alias(const vhpiCharT *net_path,
                              (const char *)alias) ? 1 : 0;
 }
 
+/*
+ * NVC extension: net taps (rt/model.h).  A plugin listens, as a
+ * receive-only end of a net, to what its receivers are given: fn is called
+ * in line, once with the value when the tap is attached and then with each
+ * new value, as
+ *
+ *    fn(user, time in fs, delta, value, size in bytes)
+ *
+ * It may only look, and taps are attached and removed from a VHPI
+ * callback, not from inside a tap.  Each function returns the tap, to be
+ * passed to nvc_vhpi_untap, or NULL.
+ */
+
+static rt_signal_t *tap_handle_signal(vhpiHandleT handle)
+{
+   c_vhpiObject *obj = from_handle(handle);
+   if (obj == NULL)
+      return NULL;
+
+   c_objDecl *decl = is_objDecl(obj);
+   if (decl != NULL)
+      return vhpi_get_signal_objDecl(decl);
+
+   c_prefixedName *pn = is_prefixedName(obj);
+   if (pn != NULL)
+      return vhpi_get_signal_prefixedName(pn);
+
+   return NULL;
+}
+
+/*
+ * The runtime signal of a port's implicit signal: which is 0 for 'driver,
+ * 1 for 'other and 2 for 'receiver.  An implicit signal of a record type
+ * is one signal for each field: field names it (NULL or "" for a scalar).
+ */
+static rt_signal_t *tap_implicit_signal(const char *inst, const char *port,
+                                        int which, const char *field)
+{
+   static const int kinds[] = {
+      IMPLICIT_DRIVER, IMPLICIT_OTHER, IMPLICIT_RECEIVER
+   };
+   if (which < 0 || which >= ARRAY_LEN(kinds) || inst == NULL || port == NULL)
+      return NULL;
+
+   vhpiHandleT ih = vhpi_handle_by_name(inst, NULL);
+   if (ih == NULL)
+      return NULL;
+
+   c_vhpiObject *obj = from_handle(ih);
+   c_abstractRegion *r = obj ? is_abstractRegion(obj) : NULL;
+   rt_scope_t *scope = r ? vhpi_get_scope_abstractRegion(r) : NULL;
+   if (scope == NULL)
+      return NULL;
+
+   char port_upper[256];
+   size_t k = 0;
+   for (; port[k] != '\0' && k < sizeof(port_upper) - 1; k++)
+      port_upper[k] = toupper((unsigned char)port[k]);
+   port_upper[k] = '\0';
+   ident_t port_id = ident_new(port_upper);
+
+   const bool scalar = (field == NULL || *field == '\0');
+
+   tree_t block = r->tree;
+   const int ndecls = tree_decls(block);
+   for (int j = 0; j < ndecls; j++) {
+      tree_t d = tree_decl(block, j);
+      if (tree_kind(d) != T_IMPLICIT_SIGNAL
+          || tree_subkind(d) != kinds[which] || !tree_has_value(d))
+         continue;
+
+      tree_t val = tree_value(d);
+      if (tree_kind(val) != T_REF || !tree_has_ref(val)
+          || tree_ident(tree_ref(val)) != port_id)
+         continue;
+
+      ident_t id = tree_ident(d);
+
+      if (scalar) {
+         for (int i = 0; i < scope->signals.count; i++) {
+            tree_t w = scope->signals.items[i]->where;
+            if (w == d || (w != NULL && tree_ident(w) == id))
+               return scope->signals.items[i];
+         }
+         return NULL;
+      }
+
+      // A record: a child scope whose name ends with the signal's name,
+      // with a signal for each field
+      const char *want = istr(id);
+      const size_t wl = strlen(want);
+      for (int i = 0; i < scope->children.count; i++) {
+         rt_scope_t *cs = scope->children.items[i];
+         const char *cn = istr(cs->name);
+         const size_t cl = strlen(cn);
+         if (cl < wl || strcasecmp(cn + cl - wl, want) != 0)
+            continue;
+
+         for (int f = 0; f < cs->signals.count; f++) {
+            tree_t w = cs->signals.items[f]->where;
+            if (w != NULL && strcasecmp(istr(tree_ident(w)), field) == 0)
+               return cs->signals.items[f];
+         }
+      }
+      return NULL;
+   }
+
+   return NULL;
+}
+
+/* A signal: each event on it (what resolver code deposits to an 'other,
+   the net solver's view for an endpoint, any other change).  The value
+   is the signal's. */
+DLLEXPORT
+void *nvc_vhpi_tap_signal(vhpiHandleT signal, rt_tap_fn_t fn, void *user)
+{
+   vhpi_clear_error();
+
+   rt_signal_t *s = tap_handle_signal(signal);
+   if (s == NULL || fn == NULL)
+      return NULL;
+
+   return tap_signal(get_model(), s, fn, user);
+}
+
+/* The same for an implicit signal of the port of an instance, which has
+   no handle: see tap_implicit_signal. */
+DLLEXPORT
+void *nvc_vhpi_tap_implicit(const vhpiCharT *inst, const vhpiCharT *port,
+                            int which, const vhpiCharT *field,
+                            rt_tap_fn_t fn, void *user)
+{
+   vhpi_clear_error();
+
+   rt_signal_t *s = tap_implicit_signal((const char *)inst,
+                                        (const char *)port, which,
+                                        (const char *)field);
+   if (s == NULL || fn == NULL)
+      return NULL;
+
+   return tap_signal(get_model(), s, fn, user);
+}
+
+/* The net solver's result for a whole net: that of which the signal is the
+   member (elem: the element of a vector, or -1), or of which the port of
+   an instance is an end (signal NULL).  The value is 4 bytes: the
+   std_ulogic position, then the logic3ds value, strength and flags.  NULL
+   if the solver does not have the net. */
+DLLEXPORT
+void *nvc_vhpi_tap_net(vhpiHandleT signal, int elem, const vhpiCharT *inst,
+                       const vhpiCharT *port, rt_tap_fn_t fn, void *user)
+{
+   vhpi_clear_error();
+
+   rt_signal_t *s = NULL;
+   if (signal != NULL)
+      s = tap_handle_signal(signal);
+   else {
+      // A 'driver of a record type is its fields: any of them names the net
+      s = tap_implicit_signal((const char *)inst, (const char *)port, 0, NULL);
+      if (s == NULL)
+         s = tap_implicit_signal((const char *)inst, (const char *)port, 0,
+                                 "VALUE");
+      elem = -1;
+   }
+
+   if (s == NULL || fn == NULL)
+      return NULL;
+
+   return tap_net(get_model(), s, elem, fn, user);
+}
+
+DLLEXPORT
+int nvc_vhpi_untap(void *tap)
+{
+   vhpi_clear_error();
+
+   if (tap == NULL)
+      return 1;
+
+   tap_free(get_model(), tap);
+   return 0;
+}
+
 void vhpi_call_foreign(vhpiHandleT handle, jit_scalar_t *args, tlab_t *tlab)
 {
    c_vhpiObject *obj = from_handle(handle);
