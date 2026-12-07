@@ -17,11 +17,16 @@ lib_libthirdparty_a_SOURCES = \
 lib_libthirdparty_a_SOURCES += \
 	thirdparty/svcd/svcd-linux.c \
 	thirdparty/svcd/svcd.h \
-	thirdparty/svcd/svcd_internal.h
+	thirdparty/svcd/svcd_internal.h \
+	thirdparty/svcd/svcd_nvc.h \
+	thirdparty/svcd/svcd_index.h
 
 EXTRA_DIST += \
 	thirdparty/svcd/svcd_util.c \
 	thirdparty/svcd/svcd_writer.c \
+	thirdparty/svcd/svcd_reader.c \
+	thirdparty/svcd/svcd_nvc.c \
+	thirdparty/svcd/svcd_index.c \
 	thirdparty/svcd/README.md
 
 if GNULIB_MEMMEM

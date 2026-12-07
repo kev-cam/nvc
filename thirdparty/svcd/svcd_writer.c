@@ -13,6 +13,7 @@
 #define _GNU_SOURCE /* mremap */
 #endif
 #include "svcd.h"
+#include "svcd_index.h"
 #include "svcd_internal.h"
 
 #include <dirent.h>
@@ -50,7 +51,19 @@ struct svcd_writer {
     uint64_t failed_seq;
     int zstd_ok;
     int have_schema;
+    svcd_ident id;
+    svcd_index *ix; /* NULL: no index */
 };
+
+/* Index trouble is reported once per process and never fails the run */
+static void svcd_ix_warn(svcd_writer *w, const char *err)
+{
+    static int warned;
+    if (warned || !err[0]) return;
+    warned = 1;
+    fprintf(stderr, "%s; going on without the index (svcd reindex %s fills it in)\n", err,
+            w->id.path);
+}
 
 static size_t svcd_parse_size(const char *s)
 {
@@ -97,6 +110,7 @@ static void svcd_clear_dir(int dirfd)
         const char *n = e->d_name;
         size_t l = strlen(n);
         int ours = !strcmp(n, "schema") || !strcmp(n, "schema.tmp") || !strcmp(n, "manifest")
+                   || !strcmp(n, "ident") || !strcmp(n, "ident.tmp")
                    || (l > 4 && !strcmp(n + l - 4, ".seg"))
                    || (l > 8 && !strcmp(n + l - 8, ".seg.tmp"));
         if (ours) unlinkat(dirfd, n, 0);
@@ -156,6 +170,22 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
     svcd_clear_dir(w->dirfd);
     w->dir = strdup(dir);
 
+    svcd_ident_init(&w->id, dir, w->o.run, w->o.slice);
+    if (svcd_ident_write(w->dirfd, &w->id) != 0) {
+        svcd_seterr(err, errlen, "svcd: cannot write %s/ident: %s", dir, strerror(errno));
+        goto fail;
+    }
+    {
+        char ierr[512] = "";
+        w->ix = svcd_index_open(w->o.index, ierr, sizeof ierr);
+        if (w->ix && svcd_index_register(w->ix, &w->id, ierr, sizeof ierr) != 0) {
+            /* Not there: no saver waits on it for the rest of the run */
+            svcd_index_close(w->ix);
+            w->ix = NULL;
+        }
+        svcd_ix_warn(w, ierr);
+    }
+
     w->nbufs = w->o.max_savers + 1;
     w->bufs = (svcd_buf *)calloc((size_t)w->nbufs, sizeof *w->bufs);
     w->state = (volatile int *)svcd_map(4096);
@@ -173,6 +203,7 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
     }
     return w;
 fail:
+    svcd_index_close(w->ix);
     if (w->dirfd >= 0) close(w->dirfd);
     if (w->state) munmap((void *)w->state, 4096);
     free(w->bufs);
@@ -213,6 +244,14 @@ int svcd_writer_put_schema(svcd_writer *w, const char *dialect, const void *blob
         != 0)
         return -1;
     w->have_schema = 1;
+    size_t dl = strlen(dialect) < sizeof w->id.dialect ? strlen(dialect) : sizeof w->id.dialect - 1;
+    memcpy(w->id.dialect, dialect, dl);
+    w->id.dialect[dl] = 0;
+    svcd_ident_write(w->dirfd, &w->id);
+    if (w->ix) {
+        char ierr[512] = "";
+        if (svcd_index_schema(w->ix, &w->id, ierr, sizeof ierr) != 0) svcd_ix_warn(w, ierr);
+    }
     return 0;
 }
 
@@ -307,6 +346,11 @@ static int svcd_save_segment(svcd_writer *w, uint64_t seq, const char *log, size
                          (unsigned long long)t1, loglen, (unsigned long long)total);
         svcd_write_all(mfd, line, (size_t)n); /* one write: lines never interleave */
         close(mfd);
+    }
+    if (w->ix) {
+        /* In the saver: a failure here is not the segment's */
+        char ierr[256];
+        svcd_index_segment(w->ix, &w->id, seq, t0, t1, total, ierr, sizeof ierr);
     }
     return 0;
 }
@@ -445,6 +489,14 @@ int svcd_writer_close(svcd_writer *w, char *err, size_t errlen)
         svcd_seterr(err, errlen, "svcd: saving segment %llu in %s failed",
                     (unsigned long long)w->failed_seq, w->dir);
         rc = -1;
+    }
+    w->id.end = (uint64_t)time(NULL);
+    snprintf(w->id.state, sizeof w->id.state, "%s", rc ? "failed" : "done");
+    svcd_ident_write(w->dirfd, &w->id);
+    if (w->ix) {
+        char ierr[512] = "";
+        if (svcd_index_finish(w->ix, &w->id, ierr, sizeof ierr) != 0) svcd_ix_warn(w, ierr);
+        svcd_index_close(w->ix);
     }
     for (int i = 0; i < w->nbufs; ++i)
         if (w->bufs[i].base) munmap(w->bufs[i].base, w->bufs[i].cap);

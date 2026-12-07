@@ -7,6 +7,7 @@
 #include "svcd_internal.h"
 
 #include <dlfcn.h>
+#include <pthread.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -52,13 +53,14 @@ static struct {
     unsigned (*isError)(size_t);
 } svcd_z;
 
-int svcd_zstd_load(void)
+/* Once per process, whichever thread asks first (readers replay segments
+ * in parallel) */
+static void svcd_zstd_load_once(void)
 {
-    if (svcd_z.state) return svcd_z.state > 0 ? 0 : -1;
     void *h = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!h) {
         svcd_z.state = -1;
-        return -1;
+        return;
     }
 #define SVCD_SYM(f, n) (*(void **)&svcd_z.f = dlsym(h, n))
     SVCD_SYM(bound, "ZSTD_compressBound");
@@ -72,10 +74,16 @@ int svcd_zstd_load(void)
     if (!svcd_z.bound || !svcd_z.createCCtx || !svcd_z.freeCCtx || !svcd_z.setParameter
         || !svcd_z.compress2 || !svcd_z.decompress || !svcd_z.isError) {
         svcd_z.state = -1;
-        return -1;
+        return;
     }
     svcd_z.state = 1;
-    return 0;
+}
+
+int svcd_zstd_load(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, svcd_zstd_load_once);
+    return svcd_z.state > 0 ? 0 : -1;
 }
 
 size_t svcd_zstd_bound(size_t n) { return svcd_z.state > 0 ? svcd_z.bound(n) : 0; }

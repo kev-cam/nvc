@@ -86,6 +86,34 @@ typedef struct svcd_nvc_var {
  * values changed (delta cycles are folded). */
 int svcd_nvc_export_vcd(svcd_store *s, const char *out, char *err, size_t errlen);
 
+/* Replay a store with values formatted, for readers (Surfer).  time() is
+ * called for every time step in order -- kind FIRST for the first, STEP,
+ * and END for the end of the simulation when it is a later time -- and
+ * after it value() for each handle whose value changed in the step, as
+ * the VCD token ("1", "b0101", "r0.5", "sabc"; a string's bytes are
+ * raw, not escaped as in a VCD file).  In
+ * the FIRST step every handle is passed.  Only handles h with
+ * want[h] != 0 (h < nwant) are passed; want = NULL passes all.  Delta
+ * cycles are folded into their step. */
+enum { SVCD_NVC_FIRST = 0, SVCD_NVC_STEP = 1, SVCD_NVC_END = 2 };
+typedef void (*svcd_nvc_time_fn)(void *user, uint64_t t, int kind);
+typedef void (*svcd_nvc_value_fn)(void *user, uint32_t handle, const char *tok, size_t len);
+int svcd_nvc_replay(svcd_store *s, const uint8_t *want, size_t nwant, svcd_nvc_time_fn time,
+                    svcd_nvc_value_fn value, void *user, char *err, size_t errlen);
+
+/* The same for count segments from first, starting from the keyframe
+ * of the segment before: what a whole replay passes for those segments.
+ * Segments can be replayed in parallel this way (each caller with its
+ * own svcd_store). */
+int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
+                             size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
+                             void *user, char *err, size_t errlen);
+
+/* The VCD header in the schema (inside the store: valid while it is
+ * open) and the largest FST handle in it. */
+int svcd_nvc_vcd_header(svcd_store *s, const char **text, size_t *len, uint32_t *max_handle,
+                        char *err, size_t errlen);
+
 /* Replay every segment's log from the previous keyframe and compare. */
 int svcd_nvc_verify(svcd_store *s, char *err, size_t errlen);
 

@@ -35,13 +35,22 @@ typedef struct svcd_writer_opts {
     int max_savers;       /* saver children alive at once; 0 = default (2) */
     int sync;             /* fdatasync each segment before renaming it */
     int no_fork;          /* save in-process (debugging, platforms without fork) */
+    /* The index (svcd_index.h): NULL = from the environment (SVCD_INDEX,
+     * SVCD_RUN, SVCD_RUN_PREFIX, SVCD_SLICE) */
+    const char *index;
+    const char *run;
+    const char *slice;
 } svcd_writer_opts;
 
 /* Defaults, then the environment: SVCD_SEGMENT (bytes, k/M/G suffix),
  * SVCD_ZSTD (level, 0 = raw), SVCD_SAVERS, SVCD_SYNC, SVCD_NOFORK. */
 void svcd_writer_opts_default(svcd_writer_opts *o);
 
-/* Create (or empty) the store directory.  NULL opts = defaults + env. */
+/* Create (or empty) the store directory.  NULL opts = defaults + env.
+ * Writes the store's `ident` (run and slice) and, if an index is
+ * configured, registers the slice there; each saved segment is announced
+ * by its saver.  An index that cannot be reached costs a warning, never
+ * the run. */
 svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts,
                               char *err, size_t errlen);
 

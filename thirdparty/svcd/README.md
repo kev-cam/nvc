@@ -1,14 +1,19 @@
-# libsvcd writer (vendored)
+# libsvcd (vendored)
 
-The writer half of Super-VCD (libsvcd), copied unchanged from
-`libsvcd/` in kev-cam/surfer-ams at d9175c20: `svcd.h`, `svcd_nvc.h`
-(the dialect nvc writes), `svcd_internal.h`, `svcd_util.c`,
-`svcd_writer.c`.  `svcd-linux.c` is nvc's: it compiles the writer on
-Linux only.  GPL-3.0-or-later, as nvc.
+The writer half of Super-VCD (libsvcd) and what its index needs, copied
+unchanged from `libsvcd/` in kev-cam/surfer-ams at 3fbc391c:
+`svcd.h`, `svcd_nvc.h` (the dialect nvc writes), `svcd_index.h`,
+`svcd_internal.h`, `svcd_util.c`, `svcd_writer.c`, `svcd_index.c`, and
+`svcd_reader.c` with `svcd_nvc.c`, which the index uses for the design's
+top-level scopes.  `svcd-linux.c` is nvc's: it compiles them on Linux
+only.  GPL-3.0-or-later, as nvc.
 
 `nvc --wave --format=svcd` writes a store through it (src/rt/wave.c).
-Reading, checking and exporting a store (`svcd info`, `svcd check`,
-`svcd export-vcd`) is libsvcd's `svcd` tool; nvc only writes.
+With `SVCD_INDEX` set (a Valkey or Redis, `unix:/path` or `host:port`),
+the store registers there and each segment is announced as it is saved
+(run name from `SVCD_RUN` or `SVCD_RUN_PREFIX`).  Reading, checking,
+exporting and finding stores (`svcd info`, `check`, `export-vcd`,
+`find`, `reindex`) is libsvcd's `svcd` tool.
 
-To update, copy the five files again from a newer libsvcd and change
-the commit above.
+To update, copy the files again from a newer libsvcd and change the
+commit above.

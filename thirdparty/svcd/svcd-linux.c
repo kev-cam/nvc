@@ -8,4 +8,7 @@
 #endif
 #include "svcd_util.c"
 #include "svcd_writer.c"
+#include "svcd_reader.c"
+#include "svcd_nvc.c"
+#include "svcd_index.c"
 #endif
