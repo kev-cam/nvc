@@ -5812,9 +5812,14 @@ static tree_t block_port_actual(tree_t block, tree_t port)
  * the regions around (a signal of a package), or it is an alias or a block
  * port that is not followed.  *exact is cleared where the name is given
  * but does not say which part of the object is meant (format_actual_name).
+ *
+ * Where the name is all of a port of the entity of an instance, *port and
+ * *of are given the port and the region of that instance (else left as
+ * they are): the kernel knows what such a port is joined to in turn.
  */
 static bool format_net_name(text_buf_t *tb, tree_t actual,
-                            c_abstractRegion *from, int depth, bool *exact)
+                            c_abstractRegion *from, int depth, bool *exact,
+                            tree_t *port, c_abstractRegion **of)
 {
    tree_t decl = actual_prefix_decl(actual);
    if (decl == NULL || depth > 16)
@@ -5832,7 +5837,7 @@ static bool format_net_name(text_buf_t *tb, tree_t actual,
          if (name == NULL)
             return false;
 
-         return format_net_name(tb, name, it, depth + 1, exact);
+         return format_net_name(tb, name, it, depth + 1, exact, port, of);
       }
       else if (it->object.kind == vhpiBlockStmtK
                && tree_kind(decl) == T_PORT_DECL) {
@@ -5844,7 +5849,17 @@ static bool format_net_name(text_buf_t *tb, tree_t actual,
             return false;
 
          // Written in the block's header, in sight of the block's generics
-         return format_net_name(tb, name, it, depth + 1, exact);
+         return format_net_name(tb, name, it, depth + 1, exact, port, of);
+      }
+
+      tree_t whole = actual;
+      while (tree_kind(whole) == T_TYPE_CONV || tree_kind(whole) == T_CONV_FUNC)
+         whole = tree_value(whole);
+
+      if (tree_kind(whole) == T_REF && tree_kind(decl) == T_PORT_DECL
+          && it->object.kind == vhpiCompInstStmtK) {
+         *port = decl;
+         *of = it;
       }
 
       format_region_path(tb, it);
@@ -5881,6 +5896,17 @@ typedef struct {
    int64_t length;
    bool    downto;
 } net_dim_t;
+
+typedef struct {
+   net_part_t  part;       // A part of a signal
+   tree_t      decl;       // The object that the signal is, or is a part of
+   rt_scope_t *top;        // The scope of a composite object, or NULL
+   rt_scope_t *owner;      // The scope that declares the object
+   bool        own;        // A port whose value is not that of what it is
+                           // mapped to (follow_hops)
+} net_hop_t;
+
+#define NET_MAX_HOPS 256   // More than a design is deep
 
 #define NET_MAX_DIMS 8
 
@@ -6665,144 +6691,355 @@ static bool format_scope_part(text_buf_t *tb, rt_scope_t *s, type_t type,
       return false;
 }
 
-// A block statement or the block of a component: the ports of these stand
-// for what the block's port map connects them to
-static bool scope_ports_pass(rt_scope_t *s)
+// What the block of an instance scope is of: T_ARCH for an instance of an
+// entity, T_BLOCK for a block statement, T_COMPONENT for the block of a
+// component that an entity is bound to, T_LAST_TREE_KIND if it has no ports
+static tree_kind_t scope_block_kind(rt_scope_t *s)
 {
    if (s->kind != SCOPE_INSTANCE || s->where == NULL
        || tree_kind(s->where) != T_BLOCK || tree_decls(s->where) == 0)
-      return false;
+      return T_LAST_TREE_KIND;
 
    tree_t h = tree_decl(s->where, 0);
    if (tree_kind(h) != T_HIER)
-      return false;
+      return T_LAST_TREE_KIND;
 
-   return tree_subkind(h) == T_BLOCK || tree_subkind(h) == T_COMPONENT;
+   switch (tree_subkind(h)) {
+   case T_BLOCK:
+   case T_COMPONENT:
+   case T_ARCH:
+      return tree_subkind(h);
+   default:
+      return T_LAST_TREE_KIND;
+   }
 }
 
 /*
- * What the kernel joined a port of an instance to: the signal that the
- * part starts in, the scalar of it, and the scalars the part has; with it
- * the object that the signal is, or is a part of: its declaration, the
- * scope of a composite object (NULL for a signal that is all of the
- * object) and the scope that declares it.
+ * Is what is on this port of the block of a scope on the net of what the
+ * block's port map connects the port to?  It is: a port of a block
+ * statement, of the block of a component and of an entity is the same wire
+ * as what it is mapped to, whatever its mode (a switch does not know of
+ * modes; in Verilog a port and what it is connected to are one net).
+ */
+static bool scope_port_passes(rt_scope_t *s, tree_t port)
+{
+   if (scope_block_kind(s) == T_LAST_TREE_KIND)
+      return false;
+
+   switch (tree_subkind(port)) {
+   case PORT_INOUT:
+   case PORT_IN:
+   case PORT_OUT:
+   case PORT_BUFFER:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * Has a port a value of its own, that is not the value of what it is
+ * mapped to?  A port of mode inout or in that the kernel joined plainly has
+ * the effective value of its actual, so it shows what is on the net of the
+ * signal outside.  A port of mode out or buffer has the value that its own
+ * sources give; one that is mapped through a conversion gives the signal
+ * outside its value whether anything drives it or not; and the kernel takes
+ * nothing across a joint between scalars of different sizes (a port of one
+ * kind of logic on a signal of another, which nvc accepts for what a
+ * Verilog design is made into).  Such a port is a member of a net of
+ * switches beside the net's signal: the net solver gives it the value of
+ * the rest of the net, and counts what drives it (nvc_vhpi_stitch_net).
+ */
+static int stitch_type_code(type_t type);
+
+// Does a conversion in a port map leave what is on the wire as it is?  A
+// type conversion does (between closely related types, element by
+// element), and so do the functions of the sv2vhdl library between its
+// kinds of logic and std_logic, which the net solver's own tables agree
+// with.  Any other function is the designer's: it may invert, or shift a
+// level, or know values that the solver does not
+static bool conv_is_wire(tree_t conv)
+{
+   switch (tree_kind(conv)) {
+   case T_TYPE_CONV:
+      return true;
+   case T_CONV_FUNC:
+      {
+         if (!tree_has_ref(conv))
+            return false;
+
+         tree_t decl = tree_ref(conv);
+         if (!is_subprogram(decl) || !tree_has_ident2(decl))
+            return false;
+
+         const char *mangled = istr(tree_ident2(decl));
+         const char *simple = istr(tree_ident(decl));
+         return strncmp(mangled, "SV2VHDL.LOGIC3D", 15) == 0
+            && (strncmp(simple, "TO_STD_LOGIC", 12) == 0
+                || strncmp(simple, "TO_LOGIC3D", 10) == 0);
+      }
+   default:
+      return false;
+   }
+}
+
+/*
+ * Is a port that its block maps whole, through conversions, one wire with
+ * what it is mapped to, for a net of switches?  It is if each conversion
+ * in its port map leaves what is on the wire as it is (conv_is_wire) and
+ * what the port is mapped to is of a kind of logic that the net solver
+ * has values of.  Else the port is where such a net ends: the signal
+ * outside has the port's value through the conversion as that of a source,
+ * and the port the signal's as its effective value, as the language has
+ * it.
+ */
+static bool port_conv_is_wire(rt_scope_t *owner, tree_t port,
+                              const rt_nexus_t *out)
+{
+   if (out->signal == NULL || out->signal->where == NULL
+       || stitch_type_code(tree_type(out->signal->where)) < 0)
+      return false;
+
+   tree_t block = owner->where;
+   const int nparams = tree_params(block);
+   for (int i = 0; i < nparams; i++) {
+      tree_t map = tree_param(block, i);
+      tree_t formal = port_map_formal(block, map);
+      if (formal == NULL || tree_ident(formal) != tree_ident(port))
+         continue;
+      else if (port_mapped_whole(map) == NULL)
+         return false;
+
+      if (tree_subkind(map) == P_NAMED) {
+         tree_t name = tree_name(map);
+         const tree_kind_t kind = tree_kind(name);
+         if ((kind == T_TYPE_CONV || kind == T_CONV_FUNC)
+             && !conv_is_wire(name))
+            return false;
+      }
+
+      tree_t value = tree_value(map);
+      const tree_kind_t kind = tree_kind(value);
+      if ((kind == T_TYPE_CONV || kind == T_CONV_FUNC)
+          && !conv_is_wire(value))
+         return false;
+
+      return true;
+   }
+
+   return false;
+}
+
+static bool port_has_own_value(tree_t port, bool plain, bool same_size)
+{
+   return !plain || !same_size
+      || (tree_subkind(port) != PORT_INOUT && tree_subkind(port) != PORT_IN);
+}
+
+/*
+ * What the kernel joined a port of an instance to, and what that is joined
+ * to in turn, outwards: at each hop the signal that the part starts in, the
+ * scalar of it and the scalars the part has; with it the object that the
+ * signal is, or is a part of: its declaration, the scope of a composite
+ * object (NULL for a signal that is all of the object) and the scope that
+ * declares it.  The first hop is what the port map of the instance names,
+ * the last one the net: the object that is a port of nothing, or a port
+ * that what is on it does not go through as one.
  *
  * The port is mapped whole to a name (port_mapped_whole), so where its
  * first nexus is joined is where what it is mapped to starts; through a
  * conversion that is of all of a port of one signal, all that the
  * conversion is to.
  *
- * A port of a block statement, or of the block of a component, is followed
- * to what that block's port map connects it to.  Where the block maps the
- * port whole, a part of it is where the first nexus of its signal is
- * joined, as far in as the part is into the signal (all of the port,
- * through a conversion of all of it).  The nexus that the part itself
+ * `by_type` says that the net is one that is resolved by its type: such a
+ * net has nothing on its signals (its ends are joined by generated VHDL),
+ * so it goes through any conversion of a whole port.  A net of switches
+ * has its value on its signals, and goes through the conversions in a
+ * port map (of a module, a component or a block statement) only where
+ * they leave what is on the wire as it is (port_conv_is_wire).
+ *
+ * A port (of a block statement, of the block of a component, of an entity)
+ * is followed to what its block's port map connects it to.  Where the
+ * block maps the port whole, a part of it is where the first nexus of its
+ * signal is joined, as far in as the part is into the signal (all of the
+ * port, through a conversion of all of it).  The nexus that the part itself
  * starts at is not asked: one that is split off after a conversion inside
  * the block has read the port keeps the conversion's outputs only.  Where
  * the block maps the port in parts, a part within one signal is followed
  * if what it is joined to follow each other outside (outer_run), and there
- * each nexus has to be asked.  Where the part does not go
- * through as one (the port is open, or mapped in parts to things apart, or
- * through a conversion of a part) it ends there, and the block's port is
- * the object, as a port of an entity always is.
+ * each nexus has to be asked.  Where the part does not go through as one
+ * (the port is open, or mapped in parts to things apart, or through a
+ * conversion of a part) it ends there, and the port is the object.
  *
- * False if the port has no signal of its own (a port that is only read may
- * be the very signal it is mapped to) or is not joined to a part of one
- * signal outside the instance (it is open, or mapped through a conversion
- * to a record).
+ * A hop is marked `own` if it is a port that has a value of its own
+ * (port_has_own_value), or comes after one on the way out: a net of
+ * switches has such ports for members.
+ *
+ * Returns the number of hops, at most `max` of which are kept: the last
+ * one always, and the first ones.  None if the port has no signal of its
+ * own (a port that is only read may be the very signal it is mapped to) or
+ * is not joined to a part of one signal outside the instance (it is open,
+ * or mapped through a conversion to a record).
+ *
+ * follow_hops is the way outwards from a part of a signal, which is the
+ * first hop; port_joined_hops starts it from what a pin's port is joined
+ * to, port_object_hops from a port of a module itself.
  */
-static bool port_joined_part(c_abstractRegion *r, tree_t port,
-                             net_part_t *part, tree_t *decl,
-                             rt_scope_t **top, rt_scope_t **owner)
+static int follow_hops(net_part_t part, bool by_type, net_hop_t *hops, int max)
 {
-   rt_model_t *m = vhpi_context()->model;
-   if (m == NULL || r->tree == NULL || tree_kind(r->tree) != T_BLOCK)
-      return false;
-
-   rt_scope_t *inst = r->scope ?: find_scope(m, r->tree);
-   if (inst == NULL)
-      return false;
-
-   // The port's own first signal, and how many scalars the port has
-   rt_signal_t *first = scope_signal(inst, port);
-   const bool one_signal = (first != NULL);
-   if (one_signal)
-      part->width = signal_width(first);
-   else {
-      rt_scope_t *sub = child_scope(inst, port);
-      if (sub == NULL || !composite_scope(sub))
-         return false;
-
-      first = scope_first_signal(sub, tree_type(port));
-      part->width = scope_scalars(sub);
-   }
-
-   if (first == NULL || part->width <= 0)
-      return false;
-
-   net_joint_t j;
-   if (!outer_joint(&(first->nexus), inst, &j))
-      return false;
-   else if (j.conv) {
-      if (!one_signal || j.own != part->width)
-         return false;
-
-      part->width = j.scalars;
-   }
-
-   part->signal = j.first->signal;
-   part->offset = j.first->offset / j.first->size;
-
    // Every hop is to a scope further out
-   for (int hops = 0; hops < 1000; hops++) {
+   int nhops = 0;
+   bool own = false;
+   for (int count = 0; count < 1000; count++) {
       // The object that the signal is (a part of), and what declares it
-      *top = NULL;
-      *owner = part->signal->parent;
-      *decl = part->signal->where;
-      for (; *owner != NULL && composite_scope(*owner);
-           *owner = (*owner)->parent) {
-         *top = *owner;
-         *decl = (*owner)->where;
+      rt_scope_t *top = NULL, *owner = part.signal->parent;
+      tree_t decl = part.signal->where;
+      for (; owner != NULL && composite_scope(owner); owner = owner->parent) {
+         top = owner;
+         decl = owner->where;
       }
 
-      if (*owner == NULL || *decl == NULL)
-         return false;
-      else if (tree_kind(*decl) != T_PORT_DECL || !scope_ports_pass(*owner))
-         return true;
+      if (owner == NULL || decl == NULL)
+         return 0;
+
+      if (nhops == max)
+         nhops--;   // The last one is the net
+
+      hops[nhops++] = (net_hop_t){ part, decl, top, owner, own };
+
+      if (tree_kind(decl) != T_PORT_DECL || !scope_port_passes(owner, decl))
+         return nhops;
 
       // On through the block's port map, if the part goes through as one
-      const int64_t in_signal = signal_width(part->signal);
+      const int64_t in_signal = signal_width(part.signal);
       rt_nexus_t *out = NULL;
-      int64_t skip = 0, width = part->width;
-      if (block_maps_whole((*owner)->where, *decl)) {
+      int64_t skip = 0, width = part.width;
+      bool plain = true;
+
+      // The port map of a pin that is bound through a component is the
+      // pin's own, on the block of the component: a conversion in it is no
+      // obstacle, as in the port map of a pin that is an instance of its
+      // entity (port_joined_hops), and the port is no object of its own
+      const bool pin_map =
+         nhops == 1 && scope_block_kind(owner) == T_COMPONENT;
+
+      if (block_maps_whole(owner->where, decl)) {
          net_joint_t h;
-         const bool joined =
-            outer_joint(&(part->signal->nexus), *owner, &h);
+         const bool joined = outer_joint(&(part.signal->nexus), owner, &h);
          if (joined && !h.conv) {
             out = h.first;
-            skip = part->offset;
+            skip = part.offset;
          }
-         else if (joined && *top == NULL && part->offset == 0
-                  && part->width == in_signal && h.own == in_signal) {
+         else if (joined && top == NULL && part.offset == 0
+                  && part.width == in_signal && h.own == in_signal
+                  && (by_type || pin_map
+                      || port_conv_is_wire(owner, decl, h.first))) {
             out = h.first;
             width = h.scalars;
+            plain = false;
          }
       }
-      else if (part->offset + part->width <= in_signal) {
-         rt_nexus_t *start = nexus_at(part->signal, part->offset);
+      else if (part.offset + part.width <= in_signal) {
+         rt_nexus_t *start = nexus_at(part.signal, part.offset);
          if (start != NULL)
-            out = outer_run(start, part->width, *owner);
+            out = outer_run(start, part.width, owner);
       }
 
       if (out == NULL)
-         return true;   // The part ends at the block's port
+         return nhops;   // The part ends at the block's port
 
-      part->signal = out->signal;
-      part->offset = out->offset / out->size + skip;
-      part->width  = width;
+      // The port that is left, and every port after one such
+      own = own || (!(pin_map && !plain)
+                    && port_has_own_value(decl, plain,
+                                          out->size == part.signal->nexus.size));
+      hops[nhops - 1].own = own;
+
+      part.signal = out->signal;
+      part.offset = out->offset / out->size + skip;
+      part.width  = width;
    }
 
-   return false;
+   return 0;
+}
+
+// All of a port of an instance: its first signal, and (the result) how
+// many scalars it has; *one_signal says whether the port is one signal.
+// NULL if the port has no signal of its own.
+static rt_signal_t *port_object(c_abstractRegion *r, tree_t port,
+                                int64_t *width, bool *one_signal)
+{
+   rt_model_t *m = vhpi_context()->model;
+   if (m == NULL || r->tree == NULL || tree_kind(r->tree) != T_BLOCK)
+      return NULL;
+
+   rt_scope_t *inst = r->scope ?: find_scope(m, r->tree);
+   if (inst == NULL)
+      return NULL;
+
+   rt_signal_t *first = scope_signal(inst, port);
+   *one_signal = (first != NULL);
+   if (*one_signal)
+      *width = signal_width(first);
+   else {
+      rt_scope_t *sub = child_scope(inst, port);
+      if (sub == NULL || !composite_scope(sub))
+         return NULL;
+
+      first = scope_first_signal(sub, tree_type(port));
+      *width = scope_scalars(sub);
+   }
+
+   return *width > 0 ? first : NULL;
+}
+
+// The hops of a pin: from what the kernel joined its port to
+static int port_joined_hops(c_abstractRegion *r, tree_t port, bool by_type,
+                            net_hop_t *hops, int max)
+{
+   // The port's own first signal, and how many scalars the port has
+   net_part_t part = {};
+   bool one_signal;
+   rt_signal_t *first = port_object(r, port, &(part.width), &one_signal);
+   if (first == NULL)
+      return 0;
+
+   rt_scope_t *inst = first->parent;
+   while (inst != NULL && composite_scope(inst))
+      inst = inst->parent;
+
+   net_joint_t j;
+   if (inst == NULL || !outer_joint(&(first->nexus), inst, &j))
+      return 0;
+   else if (j.conv) {
+      if (!one_signal || j.own != part.width)
+         return 0;
+
+      part.width = j.scalars;
+   }
+
+   part.signal = j.first->signal;
+   part.offset = j.first->offset / j.first->size;
+
+   return follow_hops(part, by_type, hops, max);
+}
+
+/*
+ * The hops of what is on all of a port of the module that an instance is
+ * in (`r` is the region of that module's instance): the port itself is the
+ * first of them.  For a pin of which nvc knows by its port map's actual
+ * alone that it is on that port: the kernel has no joint for the pin (it
+ * is behind a conversion to a record, say), but it has for the port.
+ */
+static int port_object_hops(c_abstractRegion *r, tree_t port, bool by_type,
+                            net_hop_t *hops, int max)
+{
+   net_part_t part = {};
+   bool one_signal;
+   part.signal = port_object(r, port, &(part.width), &one_signal);
+   if (part.signal == NULL)
+      return 0;
+
+   return follow_hops(part, by_type, hops, max);
 }
 
 // The package, or the instance of one, among the declarations of a block
@@ -6854,21 +7091,19 @@ static c_abstractRegion *region_around(c_abstractRegion *r, rt_scope_t *scope)
  * an "@" as VHPI names such objects ("@WORK:PKG:BUS(2)"), and so is one net
  * from wherever it is used.
  *
- * Returns false, with nothing appended, if the kernel joined the port to
- * nothing (port_joined_part), if the object is neither of the regions
- * around the instance nor of a package, or if there is no name for the
- * part.  `want` is the type of the actual as it is written
+ * This names one hop of what the port is joined to (port_joined_hops).
+ * Returns false, with nothing appended, if the object is neither of the
+ * regions around the instance nor of a package, or if there is no name for
+ * the part.  `want` is the type of the actual as it is written
  * (port_mapped_whole).  If span is not NULL it is given the object (as a
  * number), the place of the part in it and its width, in scalars.
  */
-static bool format_kernel_net(text_buf_t *tb, c_abstractRegion *r,
-                              tree_t port, type_t want, uint64_t span[3])
+static bool format_hop(text_buf_t *tb, c_abstractRegion *r,
+                       const net_hop_t *hop, type_t want, uint64_t span[3])
 {
-   net_part_t part = {};
-   tree_t decl;
-   rt_scope_t *top, *owner;
-   if (!port_joined_part(r, port, &part, &decl, &top, &owner))
-      return false;
+   const net_part_t part = hop->part;
+   tree_t decl = hop->decl;
+   rt_scope_t *top = hop->top, *owner = hop->owner;
 
    const size_t start = tb_len(tb);
 
@@ -6928,12 +7163,158 @@ static bool format_kernel_net(text_buf_t *tb, c_abstractRegion *r,
 }
 
 /*
- * The nets of the ports of an instance (nvc_vhpi_get_port_map_nets), or,
- * with `spans`, where in its object each net is that the kernel's joints
- * name (nvc_vhpi_get_port_map_spans).
+ * The net that a port of an instance is on, as the kernel has it: the name
+ * of the last hop of what the port is joined to.  Returns false, with
+ * nothing appended, if the kernel joined the port to nothing or the net has
+ * no name (format_hop).
+ *
+ * If `inner` is not NULL it is given the names of the hops before the net,
+ * the one that the port map of the instance names first, with NET_NAME_SEP between
+ * them: the ports that the net is reached through, each a name that other
+ * pins may have for the same net.  A hop without a name is left out.
  */
-static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
-                                      const char *who)
+// Between the names of a list: the unit separator, which no name has (an
+// extended identifier may have any graphic character in it)
+#define NET_NAME_SEP '\x1f'
+
+// Among the names of a list: the net is a port of a module (format_hops)
+#define NET_ENDS_AT_PORT "!"
+
+static bool format_hops(text_buf_t *tb, c_abstractRegion *r,
+                        const net_hop_t *hops, int nhops, type_t want,
+                        uint64_t span[3], text_buf_t *inner)
+{
+   if (nhops == 0 || !format_hop(tb, r, &(hops[nhops - 1]), want, span))
+      return false;
+
+   for (int i = 0; inner != NULL && i < nhops - 1; i++) {
+      const size_t at = tb_len(inner);
+      if (at > 0)
+         tb_append(inner, NET_NAME_SEP);
+
+      if (!format_hop(inner, r, &(hops[i]), want, NULL))
+         tb_trim(inner, at);
+   }
+
+   // The net is a port of a module (it is open, or mapped in parts to
+   // things apart, or through a conversion that is not known to leave the
+   // wire as it is): what the port is mapped to is another net.  That is
+   // said by a last name that is none
+   const net_hop_t *last = &(hops[nhops - 1]);
+   if (inner != NULL && tree_kind(last->decl) == T_PORT_DECL
+       && scope_block_kind(last->owner) == T_ARCH
+       && last->owner->parent != NULL
+       && last->owner->parent->kind != SCOPE_ROOT) {
+      if (tb_len(inner) > 0)
+         tb_append(inner, NET_NAME_SEP);
+      tb_cat(inner, NET_ENDS_AT_PORT);
+   }
+
+   return true;
+}
+
+static void append_type_attrs(text_buf_t *tb, type_t type);
+
+/*
+ * Is the net of this port of an instance resolved by its type?  It is if
+ * the type of the port's 'driver has a RESOLUTION attribute: the resolver
+ * plugin takes the pin for an end of such a net then, and what the pin
+ * says and hears is in its 'driver and 'other.
+ */
+static bool port_resolved_by_type(tree_t block, tree_t port)
+{
+   const int ndecls = tree_decls(block);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(block, i);
+      if (tree_kind(d) != T_IMPLICIT_SIGNAL
+          || tree_subkind(d) != IMPLICIT_DRIVER || !tree_has_value(d))
+         continue;
+
+      tree_t val = tree_value(d);
+      if (tree_kind(val) != T_REF || !tree_has_ref(val)
+          || tree_ident(tree_ref(val)) != tree_ident(port))
+         continue;
+
+      // The attributes of the type and of what it is a subtype of, as
+      // nvc_vhpi_get_driver_type_attrs gives them
+      LOCAL_TEXT_BUF tb = tb_new();
+      type_t t = tree_type(d);
+      for (int depth = 0; t != NULL && depth < 16; depth++) {
+         append_type_attrs(tb, t);
+         if (type_kind(t) == T_SUBTYPE)
+            t = type_base(t);
+         else
+            break;
+      }
+
+      return strstr(tb_get(tb), "RESOLUTION=") != NULL;
+   }
+
+   return false;
+}
+
+static bool format_kernel_net(text_buf_t *tb, c_abstractRegion *r,
+                              tree_t port, type_t want, uint64_t span[3],
+                              text_buf_t *inner)
+{
+   net_hop_t hops[NET_MAX_HOPS];
+   const int nhops =
+      port_joined_hops(r, port, port_resolved_by_type(r->tree, port),
+                       hops, NET_MAX_HOPS);
+
+   return format_hops(tb, r, hops, nhops, want, span, inner);
+}
+
+/*
+ * The same for a pin of the instance `r` that nvc can only name from its
+ * port map's actual, where that is all of the port `on` of the module that
+ * the instance is in (`of`, the region of the module's instance): the net
+ * that the kernel reaches from that port.  False, with nothing appended, if
+ * the port is where the net ends (the name from the actual is the net's
+ * then), or the net has no name.  `inner` is given the port itself first.
+ */
+static bool format_port_net(text_buf_t *tb, c_abstractRegion *r, tree_t pin,
+                            c_abstractRegion *of, tree_t on, type_t want,
+                            uint64_t span[3], text_buf_t *inner)
+{
+   net_hop_t hops[NET_MAX_HOPS];
+   const int nhops =
+      port_object_hops(of, on, port_resolved_by_type(r->tree, pin),
+                       hops, NET_MAX_HOPS);
+   if (nhops < 2)
+      return false;
+
+   return format_hops(tb, r, hops, nhops, want ?: tree_type(on), span, inner);
+}
+
+typedef enum {
+   PORT_NETS,     // The nets of the ports (nvc_vhpi_get_port_map_nets)
+   PORT_SPANS,    // Where in its object each net is (.._get_port_map_spans)
+   PORT_HOPS,     // What each net is reached through (.._get_port_map_hops)
+} port_nets_t;
+
+// Is a name one of those of a list (format_hops)?
+static bool name_in_list(const char *name, const char *list)
+{
+   const size_t len = strlen(name);
+   for (const char *p = list; *p != '\0'; ) {
+      const char *end = strchrnul(p, NET_NAME_SEP);
+      if ((size_t)(end - p) == len && strncmp(p, name, len) == 0)
+         return true;   // ("!" is no name: every name begins with ':' or '@')
+
+      p = *end == NET_NAME_SEP ? end + 1 : end;
+   }
+
+   return false;
+}
+
+/*
+ * The nets of the ports of an instance, or what else of them is asked for:
+ * where in its object each net is that the kernel's joints name, or the
+ * names of what such a net is reached through.
+ */
+static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle,
+                                      port_nets_t what, const char *who)
 {
    vhpi_clear_error();
 
@@ -6978,28 +7359,46 @@ static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
       const size_t start = tb_len(tb);
       uint64_t span[3];
       type_t want = NULL;
+      LOCAL_TEXT_BUF inner = tb_new();
       const bool joined = formal != NULL
          && tree_kind(formal) == T_PORT_DECL
          && (want = port_mapped_whole(map)) != NULL
-         && format_kernel_net(tb, r, formal, want, span);
+         && format_kernel_net(tb, r, formal, want, span,
+                              what == PORT_HOPS || check ? inner : NULL);
 
-      if (spans) {
+      // The name from the actual as it is written, where the kernel has
+      // no joint for the port (and for the check of the two)
+      LOCAL_TEXT_BUF named = tb_new();
+      bool exact = true, have = false, kernel = joined;
+      if (!joined || check) {
+         tree_t on = NULL;
+         c_abstractRegion *of = NULL;
+         have = format_net_name(named, tree_value(map), r->UpperRegion, 0,
+                                &exact, &on, &of);
+
+         // That may be all of a port of the module that the instance is
+         // in: the kernel knows what the port is joined to in turn
+         if (!joined && have && exact && on != NULL && formal != NULL
+             && tree_kind(formal) == T_PORT_DECL)
+            kernel = format_port_net(tb, r, formal, of, on, want, span,
+                                     what == PORT_HOPS ? inner : NULL);
+      }
+
+      if (what == PORT_SPANS) {
          tb_trim(tb, start);
-         if (joined)
+         if (kernel)
             tb_printf(tb, "%"PRIx64",%"PRIu64",%"PRIu64,
                       span[0], span[1], span[2]);
          continue;
       }
-
-      if (joined && !check)
+      else if (what == PORT_HOPS) {
+         tb_trim(tb, start);
+         if (kernel)
+            tb_cat(tb, tb_get(inner));
          continue;
+      }
 
-      LOCAL_TEXT_BUF named = tb_new();
-      bool exact = true;
-      const bool have =
-         format_net_name(named, tree_value(map), r->UpperRegion, 0, &exact);
-
-      if (!joined && have) {
+      if (!kernel && have) {
          if (!exact)
             tb_append(tb, '~');
          tb_cat(tb, tb_get(named));
@@ -7008,7 +7407,8 @@ static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
       if (check) {
          const char *k = joined ? tb_get(tb) + start : "";
          const char *t = have ? tb_get(named) : "";
-         if (joined && have && exact && strcmp(k, t) != 0) {
+         if (joined && have && exact && strcmp(k, t) != 0
+             && !name_in_list(t, tb_get(inner))) {
             warnf("%s: port %s of %s is on %s by what the kernel joined "
                   "and on %s by its port map's actual", who,
                   istr(tree_ident(formal)), istr(tree_ident(block)), k, t);
@@ -7024,10 +7424,10 @@ static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
             }
          }
          else if (getenv("NVC_PORT_NETS_CHECK")[0] == '2')
-            fprintf(stderr, "#NETS %s.%s kernel=%s named=%s%s\n",
+            fprintf(stderr, "#NETS %s.%s kernel=%s named=%s%s through=%s\n",
                     istr(tree_ident(block)),
                     formal != NULL ? istr(tree_ident(formal)) : "?",
-                    k, have && !exact ? "~" : "", t);
+                    k, have && !exact ? "~" : "", t, tb_get(inner));
       }
    }
 
@@ -7050,22 +7450,38 @@ static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
  * different net in every iteration.  An alias and a port of a block
  * statement are followed to what they stand for (a block's port that is
  * mapped in parts to things apart, or is open, is itself the net of what
- * is on it); a port of an entity is not followed, it is the net.  A signal
- * of a package of a library is named by its package, "@WORK:PKG:BUS(2)";
- * one of an instance of a package, below the region that declares the
- * instance, ":TOP:U1:PI:BUS(2)".
+ * is on it).  A signal of a package of a library is named by its package,
+ * "@WORK:PKG:BUS(2)"; one of an instance of a package, below the region
+ * that declares the instance, ":TOP:U1:PI:BUS(2)".
  *
  * Where the port is mapped whole to a name, the net is what the kernel
  * joined the port to when the design was elaborated (format_kernel_net):
  * the part is then the one that is meant whatever the actual's indices and
  * bounds are computed from, and one part has one name however it is
  * written.  A conversion on the port or on the actual is no obstacle.
+ *
+ * What the port is joined to may itself be a port, of the module that the
+ * instance is in.  The net is then that of the signal which THAT port is
+ * mapped to, and so on outwards, whatever the mode of the port: a pin
+ * inside a module and a pin outside it that are joined through the
+ * module's port are on one net, named by the signal furthest out
+ * (":TOP:W", not ":TOP:U1:P").  A net ends at a port that is mapped in
+ * parts to things apart or through a conversion of a part, or is open.
+ * nvc_vhpi_get_port_map_hops gives the names of the ports that a net is
+ * reached through.
+ *
  * Elsewhere, and where the kernel has no such joint (a port that is only
  * read may be the very signal it is mapped to; a conversion to a record),
  * the net is named from the actual as it is written (format_net_name), with
  * the indices that can be evaluated without running the design.  If one
  * cannot, the name does not say which part is meant: it is then given
- * after a "~", the part spelled as nvc_vhpi_get_port_map spells it.
+ * after a "~", the part spelled as nvc_vhpi_get_port_map spells it.  A
+ * name from the actual that is all of a port of the module that the
+ * instance is in is followed from that port as above, by what the kernel
+ * joined the port to.  One that is a part of such a port ends there,
+ * whatever the port is mapped to: it is then one of the names that
+ * nvc_vhpi_get_port_map_hops gives for the pins of the same net that the
+ * kernel names.
  *
  * The net is empty where it cannot be named in either way: the actual is
  * open or an expression, or the kernel's joint leads to no one part of a
@@ -7075,20 +7491,22 @@ static const vhpiCharT *port_map_nets(vhpiHandleT inst_handle, bool spans,
  *
  * Returns NULL if the handle is not an instance (a component instance or
  * the root), if the instance has no ports, or on error.  The string is
- * nvc's, and good until the next call of this or of
- * nvc_vhpi_get_port_map_spans.
+ * nvc's, and good until the next call of this, of
+ * nvc_vhpi_get_port_map_spans or of nvc_vhpi_get_port_map_hops.
  *
  * With NVC_PORT_NETS_CHECK set in the environment, a net that the two ways
  * name differently is reported as a warning (and appended to the file, if
  * the variable names one by its full path; "2" prints the two names of
- * every port).  They differ where one part is written in a way that is not
- * the plainest (a slice that is all of a vector), and would where either
- * way were wrong.
+ * every port, and what the kernel reaches the net through).  The name from
+ * the actual may be that of the net or of a port on the way to it.  The
+ * two differ where one part is written in a way that is not the plainest
+ * (a slice that is all of a vector), and would where either way were
+ * wrong.
  */
 DLLEXPORT
 const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
 {
-   return port_map_nets(inst_handle, false, "nvc_vhpi_get_port_map_nets");
+   return port_map_nets(inst_handle, PORT_NETS, "nvc_vhpi_get_port_map_nets");
 }
 
 /*
@@ -7105,12 +7523,40 @@ const vhpiCharT *nvc_vhpi_get_port_map_nets(vhpiHandleT inst_handle)
  * one signal, which no name of a net shows.
  *
  * Returns NULL as nvc_vhpi_get_port_map_nets does.  The string is nvc's,
- * and good until the next call of either.
+ * and good until the next call of this or of the other two.
  */
 DLLEXPORT
 const vhpiCharT *nvc_vhpi_get_port_map_spans(vhpiHandleT inst_handle)
 {
-   return port_map_nets(inst_handle, true, "nvc_vhpi_get_port_map_spans");
+   return port_map_nets(inst_handle, PORT_SPANS, "nvc_vhpi_get_port_map_spans");
+}
+
+/*
+ * NVC extension: what the net of each port of an instance is reached
+ * through, for the ports that nvc_vhpi_get_port_map_nets names by what the
+ * kernel joined them to.
+ * Format: "formal1=name1<US>name2;formal2=...", <US> the unit separator
+ * (character 31, which no name has); a last entry "!" that is no name
+ * says that the net is a port of a module, beyond which is another net (the
+ * port is open, mapped in parts to things apart, or through a conversion
+ * that is not known to leave the wire as it is).  The formals as
+ * nvc_vhpi_get_port_map_nets has them: the names, as it writes them, of the
+ * ports between the port and its net, the one that the port map of the
+ * instance names first.  Empty where the port map names the net itself,
+ * and for the other ports.
+ *
+ * A pin on a port of a module is on the net of the signal that the port is
+ * mapped to; another pin on the same port that nvc can only name from its
+ * port map's actual has the port for its net.  The names here are what
+ * shows that the two are on one net.
+ *
+ * Returns NULL as nvc_vhpi_get_port_map_nets does.  The string is nvc's,
+ * and good until the next call of this or of the other two.
+ */
+DLLEXPORT
+const vhpiCharT *nvc_vhpi_get_port_map_hops(vhpiHandleT inst_handle)
+{
+   return port_map_nets(inst_handle, PORT_HOPS, "nvc_vhpi_get_port_map_hops");
 }
 
 /*
@@ -7343,12 +7789,12 @@ static bool stitch_member_named(const char *net_path, rt_signal_t **member,
    // memory's element nets were declined, so their strength drivers
    // went through the VHDL resolution and read x).  Strip them for name
    // resolution; the element offset passes to registration.
-   char nbase[512];
    const char *np = net_path;
    const size_t nl = strlen(np);
+   LOCAL char *nbase = xmalloc(nl + 1);
    int64_t vidx[8];
    int nidx = 0;
-   if (nl < sizeof(nbase)) {
+   {
       size_t bl = nl;
       while (bl >= 4 && np[bl - 1] == ')' && nidx < 8) {
          size_t lp = bl - 1;
@@ -7366,8 +7812,6 @@ static bool stitch_member_named(const char *net_path, rt_signal_t **member,
       memcpy(nbase, np, bl);
       nbase[bl] = '\0';
    }
-   else
-      nbase[0] = '\0';
 
    vhpiHandleT nh = vhpi_handle_by_name(nidx > 0 ? nbase : np, NULL);
    if (nh == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 8); return false; }
@@ -7413,40 +7857,65 @@ static bool stitch_member_named(const char *net_path, rt_signal_t **member,
    return true;
 }
 
-/*
- * The same where the name does not lead to the signal (a field of a
- * record, an element of an array of two dimensions): the signal that the
- * kernel joined the port of one of the net's ends to.
- */
-static bool stitch_member_joined(c_abstractRegion *r, ident_t port_id,
-                                 rt_signal_t **member, int32_t *elem,
-                                 type_t *type)
+// The port of an instance by its name, if its port map maps it whole to a
+// name: only then does what the kernel joined it to say where it goes
+static tree_t stitch_end_port(c_abstractRegion *r, ident_t port_id)
 {
-   tree_t block = r->tree, port = NULL;
+   tree_t block = r->tree;
 
    const int nparams = tree_params(block);
-   for (int i = 0; i < nparams && port == NULL; i++) {
+   for (int i = 0; i < nparams; i++) {
       tree_t map = tree_param(block, i);
       tree_t formal = port_map_formal(block, map);
       if (formal != NULL && tree_ident(formal) == port_id
           && tree_kind(formal) == T_PORT_DECL
           && port_mapped_whole(map) != NULL)
-         port = formal;
+         return formal;
    }
 
-   net_part_t part = {};
-   tree_t decl;
-   rt_scope_t *top, *owner;
-   if (port == NULL
-       || !port_joined_part(r, port, &part, &decl, &top, &owner)
-       || part.width != 1)
-      return false;
-
-   *member = part.signal;
-   *elem = signal_width(part.signal) == 1 ? -1 : (int32_t)part.offset;
-   *type = tree_type(part.signal->where);
-   return true;
+   return NULL;
 }
+
+// How the solver is to read and write a scalar of a signal: the kind of
+// the scalars of the signal's type, whatever a type of arrays of them is
+// called (0 std_logic, 1 logic3d, 2 logic3ds); -1 for a type that the
+// solver has no values of
+static int stitch_type_code(type_t type)
+{
+   while (type != NULL && type_is_array(type))
+      type = type_elem(type);
+
+   if (type == NULL)
+      return -1;
+
+   // By what the type is called, or anything that it is a subtype of: a
+   // wire of a subtype of the designer's (subtype wire_t is
+   // resolved_logic3d) is of the kind of what that is made from.  (logic3d
+   // is itself a subtype, of natural: its name is on the way to the base)
+   for (type_t t = type; ; t = type_base(t)) {
+      const char *tname = type_pp(t);
+      if (tname == NULL)
+         ;
+      else if (strstr(tname, "logic3ds") || strstr(tname, "LOGIC3DS"))
+         return 2;
+      else if (strstr(tname, "logic3d") || strstr(tname, "LOGIC3D"))
+         return 1;
+
+      if (type_kind(t) != T_SUBTYPE)
+         break;
+   }
+
+   const well_known_t wk = is_well_known(type_ident(type_base_recur(type)));
+   return (wk == W_IEEE_ULOGIC || wk == W_IEEE_LOGIC) ? 0 : -1;
+}
+
+// A member of a net of switches: a signal, and the scalar of it that the
+// net is (-1: a signal of one scalar, as it is)
+typedef struct {
+   rt_signal_t *signal;
+   int32_t      elem;
+   type_t       type;
+} stitch_member_t;
 
 /*
  * NVC extension (#75): register a tran net's static endpoint sets with
@@ -7456,32 +7925,74 @@ static bool stitch_member_joined(c_abstractRegion *r, ident_t port_id,
  * not NULL, is the net's parent signal, added as a member endpoint
  * (contributor + rest-of-net view target).  Returns 1 when the kernel
  * accepted the net, 0 to keep the caller's fallback behaviour.
+ *
+ * The net may be reached from an end through ports that have a value of
+ * their own (follow_hops: a port of mode out or buffer of a module that the
+ * end is in, one that is mapped through a conversion or to a signal of
+ * scalars of another size, and every port after such a one on the way
+ * out).  Each of those is a member of the net as well: the solver counts
+ * what drives it and gives it the value of the rest of the net, so that
+ * the port shows inside its module what is on the wire outside.
+ *
+ * `id` is a number of the caller's for this net (-1: none), and `others`,
+ * if not NULL, has for each end that is an end of a switch the number of
+ * the net that the switch's other end is on (-1: no end of a switch).  The
+ * ends of a net that are switches to one and the same other net are a
+ * group: what such an end hears of this net leaves out what all the ends
+ * of its group say -- that came from the other net, and would go round
+ * between the two.  The kernel makes the groups, and makes them anew when
+ * shorts join nets or part them (nvc_vhpi_stitch_short).
+ *
+ * A net with no end at all (nep 0) is a wire that only shorts have
+ * something on: its signal, by net_path.
+ *
+ * An end whose number in `others` is NVC_STITCH_FOLLOW (-2) is no end of
+ * the net: it is a short's own pin, which says and hears nothing.  Its port
+ * is followed as any pin's is -- the ports on its way to the wire's signal
+ * that have a value of their own are members of the wire, and if net_path
+ * does not name a signal, the wire's signal is what the pin is joined to.
  */
+#define NVC_STITCH_FOLLOW (-2)
+
 DLLEXPORT
-int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
-                        const vhpiCharT **ports, const vhpiCharT *net_path)
+int nvc_vhpi_stitch_net2(int nep, const vhpiCharT **inst_paths,
+                         const vhpiCharT **ports, const int32_t *others,
+                         const vhpiCharT *net_path, int32_t id)
 {
    vhpi_clear_error();
 
-   if (nep < 1 || nep > 64)
-      { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 1); return 0; }
+   const bool dbg = getenv("NVC_STITCH_DEBUG") != NULL;
+#define STITCH_DECLINE(n) do {                                          \
+      if (dbg) fprintf(stderr, "#STITCH ext decline @%d\n", n);         \
+      return 0;                                                         \
+   } while (0)
 
-   sig_shared_t *drv_ss[66*3], *oth_ss[66*3], *echo_ss[66];
-   uint8_t dtypes[66], otypes[66];
+   if (nep < 0 || (nep == 0 && net_path == NULL))
+      STITCH_DECLINE(1);
+
+   // The ends, then the members
+   LOCAL sig_shared_t **drv_ss = xcalloc_array((nep + 1) * 3, sizeof(*drv_ss));
+   LOCAL sig_shared_t **oth_ss = xcalloc_array((nep + 1) * 3, sizeof(*oth_ss));
+   LOCAL sig_shared_t **echo_ss = xcalloc_array(nep + 1, sizeof(*echo_ss));
+   LOCAL uint8_t *dtypes = xcalloc_array(nep + 1, 1);
+   LOCAL uint8_t *otypes = xcalloc_array(nep + 1, 1);
+   LOCAL int32_t *elems = xcalloc_array(nep + 1, sizeof(int32_t));
+   LOCAL int32_t *oths = xcalloc_array(nep + 1, sizeof(int32_t));
+   LOCAL c_abstractRegion **end_regions =
+      xcalloc_array(nep, sizeof(*end_regions));
+   LOCAL tree_t *end_decls = xcalloc_array(nep, sizeof(tree_t));
    int n = 0;
-   c_abstractRegion *end_regions[66];
-   ident_t end_ports[66];
 
    for (int i = 0; i < nep; i++) {
       vhpiHandleT ih = vhpi_handle_by_name((const char *)inst_paths[i], NULL);
-      if (ih == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 2); return 0; }
+      if (ih == NULL) STITCH_DECLINE(2);
       c_vhpiObject *obj = from_handle(ih);
-      if (obj == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 3); return 0; }
+      if (obj == NULL) STITCH_DECLINE(3);
       c_abstractRegion *r = is_abstractRegion(obj);
-      if (r == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 4); return 0; }
+      if (r == NULL) STITCH_DECLINE(4);
 
       rt_scope_t *scope = vhpi_get_scope_abstractRegion(r);
-      if (scope == NULL) { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 5); return 0; }
+      if (scope == NULL) STITCH_DECLINE(5);
 
       char port_upper[256];
       {
@@ -7496,12 +8007,17 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
       const int ndecls = tree_decls(block);
 
       end_regions[i] = r;
-      end_ports[i] = port_id;
+      end_decls[i] = stitch_end_port(r, port_id);
+
+      // (a short's own pin: followed below, and no end)
+      if (others != NULL && others[i] == NVC_STITCH_FOLLOW)
+         continue;
 
       rt_signal_t *drv_f[3] = { NULL, NULL, NULL };
       rt_signal_t *oth_f[3] = { NULL, NULL, NULL };
       int drv_nf = 0, oth_nf = 0;
       const char *tname = NULL;
+      int tkind = -1;
 
       for (int j = 0; j < ndecls; j++) {
          tree_t d = tree_decl(block, j);
@@ -7521,7 +8037,7 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
          rt_signal_t *fld[3];
          const int nf = stitch_find_implicit(scope, d, fld);
          if (nf == 0) {
-            if (getenv("NVC_STITCH_DEBUG"))
+            if (dbg)
                fprintf(stderr, "#STITCH no runtime signal for %s\n",
                        istr(tree_ident(d)));
             return 0;
@@ -7530,6 +8046,7 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
             memcpy(drv_f, fld, sizeof(drv_f));
             drv_nf = nf;
             tname = type_pp(tree_type(d));
+            tkind = stitch_type_code(tree_type(d));
          }
          else {
             memcpy(oth_f, fld, sizeof(oth_f));
@@ -7541,21 +8058,22 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
       // reads y'other) has no IMPLICIT_OTHER — the solver simply skips
       // its view writes.  Only the 'driver side is mandatory.
       if (drv_nf == 0 || tname == NULL)
-         { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 7); return 0; }
+         STITCH_DECLINE(7);
 
-      uint8_t t = 0;   // STITCH_STD
-      if (strstr(tname, "logic3ds") || strstr(tname, "LOGIC3DS"))
-         t = 2;        // STITCH_L3DS
-      else if (strstr(tname, "logic3d") || strstr(tname, "LOGIC3D"))
-         t = 1;        // STITCH_L3D
+      // The kind of the pin is that of its 'driver (stitch_type_code: by
+      // the name of its type or of what that is a subtype of); one of no
+      // kind is taken for std_logic, as it always was
+      const uint8_t t = tkind < 0 ? 0 : (uint8_t)tkind;
       if (t == 2 && (drv_nf != 3 || (oth_nf != 0 && oth_nf != 3)))
-         { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 12); return 0; }
+         STITCH_DECLINE(12);
 
       for (int f = 0; f < 3; f++) {
          drv_ss[n*3 + f] = drv_f[f] ? &(drv_f[f]->shared) : NULL;
          oth_ss[n*3 + f] = oth_f[f] ? &(oth_f[f]->shared) : NULL;
       }
       dtypes[n] = otypes[n] = t;
+      elems[n] = -1;
+      oths[n] = others != NULL ? others[i] : -1;
 
       // The port signal itself: its edge into the member duplicates
       // this endpoint's 'driver (STD_MX auto-connect), so the solver
@@ -7563,10 +8081,10 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
       // handle just skips the exclusion for this endpoint.
       echo_ss[n] = NULL;
       {
-         char pbuf[512];
-         checked_sprintf(pbuf, sizeof(pbuf), "%s.%s",
-                         (const char *)inst_paths[i], (const char *)ports[i]);
-         vhpiHandleT ph = vhpi_handle_by_name(pbuf, NULL);
+         LOCAL_TEXT_BUF pb = tb_new();
+         tb_printf(pb, "%s.%s", (const char *)inst_paths[i],
+                   (const char *)ports[i]);
+         vhpiHandleT ph = vhpi_handle_by_name(tb_get(pb), NULL);
          if (ph != NULL) {
             c_vhpiObject *pobj = from_handle(ph);
             c_objDecl *pdecl = pobj ? is_objDecl(pobj) : NULL;
@@ -7578,64 +8096,632 @@ int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
       n++;
    }
 
-   int32_t member_elem = -1;
-   if (net_path != NULL) {
-      rt_signal_t *sig = NULL;
-      type_t mtype = NULL;
-      if (!stitch_member_named((const char *)net_path, &sig, &member_elem,
-                               &mtype)) {
-         // What the ports of the net's ends are joined to: of every end
-         // that is joined to a signal, to the same scalar of the same one.
-         // Ends that are not are on different wires, whatever put them on
-         // one net
-         sig = NULL;
-         for (int i = 0; i < nep; i++) {
-            rt_signal_t *s2;
-            int32_t e2;
-            type_t t2;
-            if (!stitch_member_joined(end_regions[i], end_ports[i], &s2,
-                                      &e2, &t2))
-               continue;
-            else if (sig == NULL) {
-               sig = s2;
-               member_elem = e2;
-               mtype = t2;
-            }
-            else if (s2 != sig || e2 != member_elem)
-               { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 18); return 0; }
+   if (net_path == NULL)
+      return x_stitch_net_register(n, drv_ss, oth_ss, dtypes, otypes,
+                                   echo_ss, NULL, elems, oths, id) ? 1 : 0;
+
+   // The members.  Each end says, by what the kernel joined its port to,
+   // which signal the net is, and which ports on the way to it have a
+   // value of their own
+   LOCAL stitch_member_t *mem = NULL;
+   int nmem = 0;
+   bool joined_root = false;
+
+   stitch_member_t root = { .elem = -1 };
+   const bool named = stitch_member_named((const char *)net_path,
+                                          &(root.signal), &(root.elem),
+                                          &(root.type));
+
+   for (int i = 0; i < nep; i++) {
+      net_hop_t hops[NET_MAX_HOPS];
+      const int nhops = end_decls[i] == NULL ? 0
+         : port_joined_hops(end_regions[i], end_decls[i], false, hops,
+                            NET_MAX_HOPS);
+
+      for (int k = 0; k < nhops; k++) {
+         const net_part_t *part = &(hops[k].part);
+         const bool last = (k == nhops - 1);
+         if (!last && !hops[k].own)
+            continue;
+         else if (part->width != 1) {
+            if (last)
+               break;       // Not on one scalar: as an end without a joint
+            STITCH_DECLINE(19);
          }
 
-         if (sig == NULL)
-            { if (getenv("NVC_STITCH_DEBUG")) fprintf(stderr, "#STITCH ext decline @%d\\n", 17); return 0; }
+         const stitch_member_t m = {
+            .signal = part->signal,
+            .elem   = signal_width(part->signal) == 1
+                         ? -1 : (int32_t)part->offset,
+            .type   = tree_type(part->signal->where),
+         };
+
+         if (last) {
+            // What the ports of the net's ends are joined to: of every
+            // end that is joined to a signal, to the same scalar of the
+            // same one.  Ends that are not are on different wires,
+            // whatever put them on one net
+            if (!named && !joined_root) {
+               root = m;
+               joined_root = true;
+            }
+            else if (!named && (m.signal != root.signal
+                                || m.elem != root.elem))
+               STITCH_DECLINE(18);
+         }
+         else {
+            int at = 0;
+            while (at < nmem && (mem[at].signal != m.signal
+                                 || mem[at].elem != m.elem))
+               at++;
+
+            if (at == nmem) {
+               mem = xrealloc_array(mem, nmem + 1, sizeof(*mem));
+               mem[nmem++] = m;
+            }
+         }
+      }
+   }
+
+   if (!named && !joined_root)
+      STITCH_DECLINE(17);
+
+   const int total = n + 1 + nmem;
+   drv_ss = xrealloc_array(drv_ss, total * 3, sizeof(*drv_ss));
+   oth_ss = xrealloc_array(oth_ss, total * 3, sizeof(*oth_ss));
+   echo_ss = xrealloc_array(echo_ss, total, sizeof(*echo_ss));
+   dtypes = xrealloc_array(dtypes, total, 1);
+   otypes = xrealloc_array(otypes, total, 1);
+   elems = xrealloc_array(elems, total, sizeof(int32_t));
+   oths = xrealloc_array(oths, total, sizeof(int32_t));
+
+   for (int k = -1; k < nmem; k++) {
+      const stitch_member_t *m = k < 0 ? &root : &(mem[k]);
+      if (k >= 0 && m->signal == root.signal && m->elem == root.elem)
+         continue;   // The net's signal itself
+
+      // The kind of the member is that of its scalars.  The net's signal
+      // is taken for std_logic if it is of no kind (as it always was); a
+      // port on the way that the solver has no values of cannot be one
+      // wire with the rest
+      int kind = stitch_type_code(m->type);
+      if (kind < 0) {
+         if (k >= 0)
+            STITCH_DECLINE(20);
+         kind = 0;
       }
 
-      // The kind of the member is that of its scalars, whatever a type
-      // of arrays of them is called
-      type_t scalar = mtype;
-      while (scalar != NULL && type_is_array(scalar))
-         scalar = type_elem(scalar);
-
-      const char *tname = scalar != NULL ? type_pp(scalar) : NULL;
-      uint8_t t = 0;
-      if (tname != NULL) {
-         if (strstr(tname, "logic3ds") || strstr(tname, "LOGIC3DS"))
-            t = 2;
-         else if (strstr(tname, "logic3d") || strstr(tname, "LOGIC3D"))
-            t = 1;
-      }
-
-      drv_ss[n*3] = &(sig->shared);
-      oth_ss[n*3] = &(sig->shared);   // member: view deposits back into it
+      drv_ss[n*3] = &(m->signal->shared);
+      oth_ss[n*3] = &(m->signal->shared);   // member: view deposits back
       drv_ss[n*3+1] = drv_ss[n*3+2] = NULL;
       oth_ss[n*3+1] = oth_ss[n*3+2] = NULL;
-      dtypes[n] = otypes[n] = t;
+      dtypes[n] = otypes[n] = kind;
       echo_ss[n] = NULL;
+      elems[n] = m->elem;
+      oths[n] = -1;
       n++;
    }
 
-   return x_stitch_net_register(n, drv_ss, oth_ss, dtypes, otypes,
-                                echo_ss,
-                                (const char *)net_path, member_elem) ? 1 : 0;
+#undef STITCH_DECLINE
+
+   return x_stitch_net_register(n, drv_ss, oth_ss, dtypes, otypes, echo_ss,
+                                (const char *)net_path, elems, oths,
+                                id) ? 1 : 0;
+}
+
+// The net of a port of an instance, by the port's name ("<instance>.<port>",
+// with "(N)" for one scalar of a vector): the name of what the kernel joined
+// the port to, furthest out, as the resolver plugin has the net.  NULL if
+// the name is that of no port of an instance that is mapped whole to a name,
+// or the port is where its net ends (it is open, or mapped through a
+// function that is the designer's).  The caller frees the name.
+static char *stitch_port_net(const char *path, int32_t elem)
+{
+   size_t end = strlen(path);
+   while (end > 0 && path[end - 1] == ')') {
+      size_t lp = end - 1;
+      while (lp > 0 && path[lp] != '(')
+         lp--;
+      if (path[lp] != '(')
+         break;
+      end = lp;
+   }
+
+   size_t dot = end;
+   while (dot > 0 && path[dot - 1] != '.' && path[dot - 1] != ':')
+      dot--;
+   if (dot < 2 || end - dot == 0 || end - dot >= 256)
+      return NULL;
+
+   LOCAL char *inst = xmalloc(dot);
+   memcpy(inst, path, dot - 1);
+   inst[dot - 1] = '\0';
+
+   vhpiHandleT ih = vhpi_handle_by_name(inst, NULL);
+   vhpi_clear_error();
+   c_vhpiObject *obj = ih != NULL ? from_handle(ih) : NULL;
+   c_abstractRegion *r = obj != NULL ? is_abstractRegion(obj) : NULL;
+   if (r == NULL)
+      return NULL;
+
+   char up[256];
+   for (size_t k = dot; k < end; k++)
+      up[k - dot] = toupper((unsigned char)path[k]);
+   up[end - dot] = '\0';
+
+   const ident_t port_id = ident_new(up);
+   tree_t port = stitch_end_port(r, port_id);
+   net_hop_t hops[NET_MAX_HOPS];
+   int nhops = 0;
+   type_t want = NULL;
+
+   if (port != NULL) {
+      nhops = port_object_hops(r, port, false, hops, NET_MAX_HOPS);
+      if (nhops < 2)
+         return NULL;
+
+      // One scalar of a port of several: the same scalar of each hop, if
+      // each is all of the port
+      want = tree_type(port);
+      if (elem >= 0) {
+         const int64_t width = hops[0].part.width;
+         if (elem >= width || !type_is_array(want))
+            return NULL;
+
+         for (int k = 0; k < nhops; k++) {
+            if (hops[k].part.width != width)
+               return NULL;
+            hops[k].part.offset += elem;
+            hops[k].part.width = 1;
+         }
+         want = type_elem(want);
+      }
+      else if (hops[nhops - 1].part.width != 1)
+         return NULL;
+   }
+   else {
+      // A port that is not mapped whole to a name: one scalar of it, by
+      // what its own part of the port map joins it to (pv(1) => b)
+      if (r->tree == NULL || tree_kind(r->tree) != T_BLOCK)
+         return NULL;
+
+      const int nports = tree_ports(r->tree);
+      for (int i = 0; port == NULL && i < nports; i++) {
+         if (tree_ident(tree_port(r->tree, i)) == port_id)
+            port = tree_port(r->tree, i);
+      }
+      if (port == NULL)
+         return NULL;
+
+      net_part_t part = {};
+      bool one_signal;
+      int64_t width = 0;
+      part.signal = port_object(r, port, &width, &one_signal);
+      if (part.signal == NULL || !one_signal)
+         return NULL;
+
+      want = tree_type(port);
+      int64_t scalar = 0;
+      if (elem >= 0) {
+         if (elem >= width || !type_is_array(want))
+            return NULL;
+         scalar = elem;
+         want = type_elem(want);
+      }
+      else if (width != 1)
+         return NULL;
+
+      // The nexus that has the scalar.  A part of the port map may be of
+      // several scalars that the kernel has as one (a slice that is mapped
+      // to a vector with one driver): that part is followed, and the
+      // scalar is as far into each hop as it is into the part
+      rt_nexus_t *n = &(part.signal->nexus);
+      unsigned at = 0;
+      for (; at < part.signal->n_nexus && n != NULL; at++, n = n->chain) {
+         const int64_t first = n->offset / n->size;
+         if (scalar >= first && scalar < first + n->width)
+            break;
+      }
+      if (n == NULL || at == part.signal->n_nexus)
+         return NULL;
+
+      part.offset = n->offset / n->size;
+      part.width = n->width;
+      const int64_t inner = scalar - part.offset;
+
+      nhops = follow_hops(part, false, hops, NET_MAX_HOPS);
+      if (nhops < 2)
+         return NULL;
+
+      for (int k = 0; k < nhops; k++) {
+         if (hops[k].part.width != part.width)
+            return NULL;
+         hops[k].part.offset += inner;
+         hops[k].part.width = 1;
+      }
+   }
+
+   LOCAL_TEXT_BUF tb = tb_new();
+   if (!format_hops(tb, r, hops, nhops, want, NULL, NULL))
+      return NULL;
+
+   return xstrdup(tb_get(tb));
+}
+
+// An end of a short, by its name: the wire that the solver has by that
+// name; else the name is to be that of a signal -- of one that is a member
+// of a wire (a port on the way to the wire's signal), that wire; of a port
+// of an instance, the net of what the port is mapped to; of a signal that
+// is on no net yet and can be made a wire of its own (fresh: one scalar of
+// std_ulogic or of logic3d), that signal.  False if the name is none of
+// these.
+typedef struct {
+   const char  *name;     // The wire's name, as the solver has or gets it
+   char        *own;      // ... if it was made here (the caller frees it)
+   rt_signal_t *signal;   // The signal, if it was looked up
+   int32_t      elem;
+   bool         fresh;
+} stitch_short_end_t;
+
+static bool stitch_short_end(const char *path, stitch_short_end_t *e,
+                             int depth)
+{
+   e->name   = path;
+   e->own    = NULL;
+   e->signal = NULL;
+   e->elem   = -1;
+   e->fresh  = false;
+
+   if (path == NULL || *path == '\0')
+      return false;
+   else if (x_stitch_is_wire(path))
+      return true;
+
+   type_t type = NULL;
+   if (!stitch_member_named(path, &(e->signal), &(e->elem), &type)) {
+      vhpi_clear_error();
+      return false;
+   }
+
+   // (a name that is found by its signal is a name of the wire from here
+   // on: the next call finds it at once, and so does %v)
+   const char *wire = x_stitch_wire_of(&(e->signal->shared), e->elem);
+   if (wire != NULL) {
+      (void)x_stitch_net_alias(wire, path);
+      e->name = wire;
+      return true;
+   }
+
+   // A port of an instance is a name of the net of what it is mapped to
+   char *net = depth < 2 ? stitch_port_net(path, e->elem) : NULL;
+   if (net != NULL) {
+      stitch_short_end_t outer;
+      if (!stitch_short_end(net, &outer, depth + 1)) {
+         free(net);
+         return false;
+      }
+
+      e->signal = outer.signal;
+      e->elem   = outer.elem;
+      e->fresh  = outer.fresh;
+      if (outer.own != NULL) {
+         e->own = outer.own;
+         free(net);
+      }
+      else if (outer.name == net)
+         e->own = net;
+      else
+         free(net);
+      e->name = e->own != NULL ? e->own : outer.name;
+
+      if (!e->fresh)
+         (void)x_stitch_net_alias(e->name, path);
+      return true;
+   }
+
+   // A signal of another type would be read and written as what it is not,
+   // one of several scalars as one of them, and scalars of another size
+   // than the kind's (a type of the designer's that is named like one of
+   // the library's) are no scalars of that kind
+   const int kind = stitch_type_code(type);
+   const unsigned size = e->signal->nexus.size;
+   if ((kind != 0 && kind != 1)
+       || (kind == 0 && size != 1)
+       || (kind == 1 && size != 1 && size != 2 && size != 4)
+       || (e->elem < 0 && signal_width(e->signal) != 1))
+      return false;
+
+   e->fresh = true;
+   return true;
+}
+
+// A short is put in or taken out, each end as stitch_short_end has it
+static int stitch_short_apply(const char *path_a, const char *path_b, bool on)
+{
+   // Both ends are looked at before a wire is made of either: a short that
+   // cannot be put in leaves nothing behind
+   stitch_short_end_t a, b;
+   int result = 0;
+   if (!stitch_short_end(path_a, &a, 0))
+      return 0;
+   else if (!stitch_short_end(path_b, &b, 0))
+      ;
+   else if (!on)
+      result = !a.fresh && !b.fresh && x_stitch_short(a.name, b.name, false);
+   else if (a.fresh && b.fresh && a.signal == b.signal && a.elem == b.elem)
+      result = 1;   // A signal with itself: nothing to join
+   else if (a.fresh && !nvc_vhpi_stitch_net2(0, NULL, NULL, NULL,
+                                             (const vhpiCharT *)a.name, -1))
+      ;
+   else if (b.fresh && !nvc_vhpi_stitch_net2(0, NULL, NULL, NULL,
+                                             (const vhpiCharT *)b.name, -1))
+      ;
+   else {
+      // (a wire that was made of what a port is mapped to is named by the
+      // port as well)
+      if (a.fresh && a.name != path_a)
+         (void)x_stitch_net_alias(a.name, path_a);
+      if (b.fresh && b.name != path_b)
+         (void)x_stitch_net_alias(b.name, path_b);
+
+      result = x_stitch_short(a.name, b.name, true) ? 1 : 0;
+   }
+
+   free(a.own);
+   free(b.own);
+   return result;
+}
+
+// What was asked for where no wire can be made (x_stitch_can_register):
+// before the first cycle -- another plugin may yet register the net of the
+// same signal -- or inside an update phase.  Done, in the order of the
+// calls, before the next update phase (x_stitch_defer)
+typedef struct {
+   char *a, *b;
+   bool  on;
+} stitch_request_t;
+
+static stitch_request_t *stitch_requests = NULL;
+static int stitch_nrequests = 0, stitch_requests_max = 0;
+
+static void stitch_requests_run(void)
+{
+   // (taken off first: what is done here may be asked to wait again)
+   stitch_request_t *reqs = stitch_requests;
+   const int n = stitch_nrequests;
+   stitch_requests = NULL;
+   stitch_nrequests = stitch_requests_max = 0;
+
+   for (int i = 0; i < n; i++) {
+      (void)stitch_short_apply(reqs[i].a, reqs[i].b, reqs[i].on);
+      free(reqs[i].a);
+      free(reqs[i].b);
+   }
+
+   free(reqs);
+}
+
+/*
+ * NVC extension (#75): a switch of the library sv2vhdl (sv_tran.vhd) whose
+ * two ends are pins of nets that the kernel's net solver has
+ * (nvc_vhpi_stitch_net2).  The solver passes values through it itself from
+ * here on, with no delay: what is on one side of the switch is on the
+ * other in the same cycle, through any number of switches.  The process
+ * of the switch is given nothing and asked nothing.
+ *
+ * inst_path names the instance; kind says what the switch does: 1 sv_tran,
+ * 2 sv_rtran, 3 sv_tranif0, 4 sv_tranif1, 5 sv_rtranif0, 6 sv_rtranif1 (in
+ * the kind of logic that its architecture has it in: the 'driver of its
+ * ends says which).  The two ends are the two ports of the instance that
+ * have a 'driver; the control of a gated switch is its port CTRL.
+ *
+ * Returns 1 if the solver has the switch; 0 if not (it is no switch as
+ * the library has them, its ends are not the two ends of one switch as the
+ * solver's nets have them, or this is not --std=2040): the switch is its
+ * process's then, a delta cycle from one side to the other.
+ */
+DLLEXPORT
+int nvc_vhpi_stitch_switch(const vhpiCharT *inst_path, int32_t kind)
+{
+   vhpi_clear_error();
+
+   if (inst_path == NULL || standard() != STD_MX)
+      return 0;
+
+   vhpiHandleT ih = vhpi_handle_by_name((const char *)inst_path, NULL);
+   c_vhpiObject *obj = ih != NULL ? from_handle(ih) : NULL;
+   c_abstractRegion *r = obj != NULL ? is_abstractRegion(obj) : NULL;
+   rt_scope_t *scope = r != NULL ? vhpi_get_scope_abstractRegion(r) : NULL;
+   if (scope == NULL)
+      return 0;
+
+   // The 'driver of each port that the architecture has one of: two
+   tree_t block = r->tree;
+   const int ndecls = tree_decls(block);
+   rt_signal_t *drv[2] = { NULL, NULL };
+   int n = 0;
+
+   for (int j = 0; j < ndecls; j++) {
+      tree_t d = tree_decl(block, j);
+      if (tree_kind(d) != T_IMPLICIT_SIGNAL
+          || tree_subkind(d) != IMPLICIT_DRIVER || !tree_has_value(d))
+         continue;
+
+      tree_t val = tree_value(d);
+      if (tree_kind(val) != T_REF || !tree_has_ref(val))
+         continue;
+
+      rt_signal_t *fld[3];
+      if (n == 2 || stitch_find_implicit(scope, d, fld) == 0)
+         return 0;
+
+      drv[n++] = fld[0];
+   }
+
+   if (n != 2)
+      return 0;
+
+   // The control of a gated switch: the signal of its port, which is the
+   // signal that the port is mapped to where nvc made the port a name of
+   // that (the kernel finds the scalar of it: stitch_ctl_nexus)
+   sig_shared_t *ctl = NULL;
+   if (kind >= 3) {
+      LOCAL_TEXT_BUF pb = tb_new();
+      tb_printf(pb, "%s.ctrl", (const char *)inst_path);
+      vhpiHandleT ph = vhpi_handle_by_name(tb_get(pb), NULL);
+      c_vhpiObject *pobj = ph != NULL ? from_handle(ph) : NULL;
+      c_objDecl *pdecl = pobj != NULL ? is_objDecl(pobj) : NULL;
+      rt_signal_t *psig = pdecl != NULL ? vhpi_get_signal_objDecl(pdecl) : NULL;
+      vhpi_clear_error();
+      if (psig == NULL)
+         return 0;
+
+      ctl = &(psig->shared);
+   }
+
+   return x_stitch_switch(&(drv[0]->shared), &(drv[1]->shared), kind, ctl,
+                          scope) ? 1 : 0;
+}
+
+/*
+ * NVC extension: a short between two wires is put in (on not 0) or taken
+ * out.  The two are one net while there is a short between them: what
+ * drives one is on the other in the same cycle, and a pin on one of them
+ * hears what everything on either says.  This is what sv_alias is in a
+ * design.  It may be called while the simulation runs
+ * (sv_net_pkg.sv_net_short does, from VHDL): the short is there, or gone,
+ * in the next cycle.
+ *
+ * A wire is named by its signal, by a port that it is reached through, or
+ * by any port of an instance that is mapped to it (".top.w", "top.u1.p",
+ * ":top:w(3)").  A wire is a net that nvc_vhpi_stitch_net2 registered; a
+ * signal that is on none (one that has no pin on it) becomes one here when
+ * a short is put on it, if it is one scalar of std_ulogic or of logic3d.
+ * Before the first cycle (a plugin's callback at the start of simulation)
+ * that waits until every plugin has registered its nets.
+ *
+ * Shorts between the same two wires are counted: the two are one net until
+ * as many are taken out as were put in.  Returns 1 if both are wires and,
+ * for a short that is taken out, there was one between them; else 0.  (Of
+ * a request that has to wait the answer is 1 if both can be wires: whether
+ * there is a short to take out is known when it is done.)  Shorts are of
+ * --std=2040: in another standard the answer is 0.
+ */
+DLLEXPORT
+int nvc_vhpi_stitch_short(const vhpiCharT *path_a, const vhpiCharT *path_b,
+                          int on)
+{
+   vhpi_clear_error();
+
+   if (path_a == NULL || path_b == NULL)
+      return 0;
+
+   // The names of signals are looked up through VHPI, which nvc has while
+   // a design runs with a plugin loaded (--load).  Every design with a
+   // switch or an sv_alias in it runs with the resolver plugin; one of
+   // plain signals only, shorted from VHDL, has to as well
+   if (global_context == NULL || global_context->model == NULL) {
+      static bool said = false;
+      if (!said && on) {
+         said = true;
+         warnf("a short between %s and %s is not put in: the names of nets "
+               "are looked up through VHPI, which nvc has while a design "
+               "runs with a plugin loaded (--load, the resolver plugin of "
+               "the sv2vhdl library)",
+               (const char *)path_a, (const char *)path_b);
+      }
+      return 0;
+   }
+   else if (standard() != STD_MX) {
+      // (the solver gives a wire its value through a source that only
+      // mixed mode knows for what it is)
+      static bool said = false;
+      if (!said && on) {
+         said = true;
+         warnf("a short between %s and %s is not put in: shorts are of "
+               "--std=2040", (const char *)path_a, (const char *)path_b);
+      }
+      return 0;
+   }
+
+   const char *a = (const char *)path_a, *b = (const char *)path_b;
+
+   // A wire may have to be made, and cannot be here; or something is
+   // waiting already, which this has to come after
+   if (stitch_nrequests > 0 || !x_stitch_can_register()) {
+      stitch_short_end_t ea, eb;
+      const bool known = stitch_short_end(a, &ea, 0);
+      const bool both = known && stitch_short_end(b, &eb, 0);
+      // (a short that is taken out of a signal that is no wire is none,
+      // unless something that waits makes a wire of it first)
+      const bool wait = both
+         && (stitch_nrequests > 0 || (on && (ea.fresh || eb.fresh)));
+      free(known ? ea.own : NULL);
+      free(both ? eb.own : NULL);
+
+      if (!both)
+         return 0;
+      else if (wait) {
+         if (stitch_nrequests == stitch_requests_max) {
+            stitch_requests_max = MAX(8, stitch_requests_max * 2);
+            stitch_requests = xrealloc_array(stitch_requests,
+                                             stitch_requests_max,
+                                             sizeof(stitch_request_t));
+         }
+
+         stitch_requests[stitch_nrequests++] =
+            (stitch_request_t){ xstrdup(a), xstrdup(b), on != 0 };
+         x_stitch_defer(stitch_requests_run);
+         return 1;
+      }
+   }
+
+   return stitch_short_apply(a, b, on != 0);
+}
+
+// VHPIDIRECT sv_net_pkg.sv_net_short (the string ABI is pointer, length):
+// nvc_vhpi_stitch_short from VHDL
+int32_t sv2vhdl_net_short(const uint8_t *a, int64_t alen, const uint8_t *b,
+                          int64_t blen, int32_t plug)
+{
+   if (a == NULL || b == NULL || alen <= 0 || blen <= 0
+       || alen > 65536 || blen > 65536)
+      return 0;
+
+   LOCAL char *pa = xmalloc((size_t)alen + 1);
+   LOCAL char *pb = xmalloc((size_t)blen + 1);
+   memcpy(pa, a, alen);
+   pa[alen] = 0;
+   memcpy(pb, b, blen);
+   pb[blen] = 0;
+
+   return nvc_vhpi_stitch_short((const vhpiCharT *)pa,
+                                (const vhpiCharT *)pb, plug != 0);
+}
+
+// The same without the switches' other ends
+DLLEXPORT
+int nvc_vhpi_stitch_net(int nep, const vhpiCharT **inst_paths,
+                        const vhpiCharT **ports, const vhpiCharT *net_path)
+{
+   return nvc_vhpi_stitch_net2(nep, inst_paths, ports, NULL, net_path, -1);
+}
+
+/*
+ * NVC extension: another name of a net that nvc_vhpi_stitch_net registered
+ * under net_path: the path of a port of a module that the net is reached
+ * through, as nvc_vhpi_get_port_map_hops names it (":TOP:U1:P" or
+ * ".top.u1.p").  A strength query (%v) from inside the module asks for the
+ * net by that port.  Returns 1 if the kernel has the net, else 0.
+ */
+DLLEXPORT
+int nvc_vhpi_stitch_net_alias(const vhpiCharT *net_path,
+                              const vhpiCharT *alias)
+{
+   vhpi_clear_error();
+
+   return x_stitch_net_alias((const char *)net_path,
+                             (const char *)alias) ? 1 : 0;
 }
 
 void vhpi_call_foreign(vhpiHandleT handle, jit_scalar_t *args, tlab_t *tlab)

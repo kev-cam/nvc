@@ -68,5 +68,7 @@ void issue1192_startup(void);
 void issue1213_startup(void);
 void issue1233_startup(void);
 void issue1240_startup(void);
+void mxshort1_startup(void);
+void mxshort2_startup(void);
 
 #endif  // _VHPI_TEST_H

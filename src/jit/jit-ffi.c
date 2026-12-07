@@ -407,8 +407,11 @@ static void *ffi_prepare_ghdl(tree_t decl, const char *symbol)
    tree_t sub = tree_ref(decl);
    const int nports = tree_ports(sub);
 
-   const size_t ghdl_ffi_sz =
-      sizeof(ghdl_ffi_t) + (2 + nports*3) * sizeof(ghdl_arg_t);
+   // (the types follow the arguments, and are pointers: with an odd number
+   // of ports they were stored at an address that is none for a pointer)
+   const size_t ghdl_ffi_sz = ALIGN_UP(
+      sizeof(ghdl_ffi_t) + (2 + nports*3) * sizeof(ghdl_arg_t),
+      sizeof(ffi_type *));
    ghdl_ffi_t *gffi =
       jit_mspace_alloc(ghdl_ffi_sz + nports * 2 * sizeof(ffi_type *));
    ffi_type **types = (void *)gffi + ghdl_ffi_sz;

@@ -1220,8 +1220,12 @@ def resolve_net(nets, design_name):
             return False
         if _is_connect_net(net) or _is_federation_net(net):
             return False
+        # (a net of several wires, which a short joins, by the name of any
+        # of its wires: each has its signal among the drivers)
+        names = [net["net_name"]] + [d.get("ename") or "" for d in net["drivers"]
+                                     if d.get("is_signal")]
         for e in excl:
-            if e in net["net_name"]:
+            if any(e in name for name in names):
                 return False
         types = set()
         for drv in net["drivers"]:

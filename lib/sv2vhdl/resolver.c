@@ -116,7 +116,9 @@ typedef void (*sm_reset_fn)(void);
 
 /* ---------- Data structures ---------- */
 
-#define MAX_ENDPOINTS 64
+#define MAX_HOPS      64   /* names kept of what a pin reaches its net through */
+
+struct net_info;
 
 /*
  * One endpoint on a net: a 'driver signal paired with a 'receiver (or 'other).
@@ -129,6 +131,20 @@ typedef struct endpoint {
     char mode[8];                  /* static port mode: "in"/"out"/"inout"/"" */
     char kind[24];                 /* primitive entity, lowercased: "sv_alias".. */
     char type_attrs[MAX_VAL];      /* the 'driver type's user attributes: "NAME=value" lines */
+    struct net_info *other;        /* a switch's end: the net of its other end */
+    struct net_info *other_wire;   /* ... and the wire of that net that the
+                                      other end is on (join_shorts) */
+    int  across;                   /* a switch's end whose other end is on
+                                      another wire of its own net: with the
+                                      short that joins the two wires, the
+                                      switch is nothing */
+    int  gone;                     /* a short's own pin: no end of the net (it
+                                      says and hears nothing), but the way
+                                      from it to the wire's signal is the
+                                      wire's (stitch_register_net) */
+    int  pair_first;               /* a switch's end: the one of its two by
+                                      which the switch is told to the
+                                      kernel (stitch_register_switches) */
 } endpoint_t;
 
 /*
@@ -137,14 +153,33 @@ typedef struct endpoint {
  */
 typedef struct net_info {
     char net_name[MAX_NAME];
+    int  id;                   /* its number, for the kernel (group_switches) */
     char init_value[MAX_VAL];  /* initial value of net signal (read at time 0) */
-    endpoint_t endpoints[MAX_ENDPOINTS];
+    endpoint_t *endpoints;     /* as many as the design puts on the net */
     int  n_endpoints;
+    int  cap_endpoints;
     int  needs_resolution;
     int  has_span;             /* nvc said where in its object the net is */
     unsigned long long span_obj;    /* the object, as a number */
     unsigned long long span_off;    /* the scalar of it the net starts at */
     unsigned long long span_width;  /* the scalars the net has */
+    int  kernel_named;         /* net_name is where nvc's kernel says the net ends */
+    int  ends_at_port;         /* ... and that is a port of a module */
+    char **aliases;            /* the ports the net is reached through, by name */
+    int  n_aliases;
+    char *long_name;           /* the whole name, if net_name is short for it
+                                  (fit_ename) */
+    struct net_info *shorted;  /* a wire of a net of several, which a short
+                                  joins (join_shorts): the one of them that
+                                  the net is known by -- itself, for that one */
+    struct net_info *next_wire;  /* ... the next wire of that net; of the one
+                                    that it is known by, the first other */
+    struct net_info *last_wire;  /* (of the one that it is known by: the last) */
+    int  offered;              /* the generator left the net to the kernel */
+    int  first_short;          /* of the one that the net is known by: the
+                                  first short of the net, as 1 + its place
+                                  in g_shorts; 0: none */
+    struct net_info *joined;   /* nets joined by switches: towards one of them */
     struct net_info *next;
 } net_info_t;
 
@@ -152,8 +187,49 @@ typedef struct net_info {
 
 static net_info_t *g_nets = NULL;
 static int g_total_instances = 0;
+
+/* A short (sv_alias) between two wires: see join_shorts */
+typedef struct {
+    char inst[MAX_NAME];
+    net_info_t *a, *b;
+    int next;                  /* the next short of the same net, as 1 + its
+                                  place in g_shorts; 0: none */
+} short_t;
+
+static short_t *g_shorts = NULL;
+static int g_n_shorts = 0;
+
+/* The net that a wire is part of, by the wire that the net is known by */
+static net_info_t *short_rep(net_info_t *n)
+{
+    return n->shorted ? n->shorted : n;
+}
+
+
+/* The ends of a net that are ends of it: not the pins of shorts */
+static int net_live_ends(const net_info_t *n)
+{
+    int live = 0;
+    for (int i = 0; i < n->n_endpoints; i++)
+        live += !n->endpoints[i].gone;
+    return live;
+}
+
+/* Is a net resolved by its type (a RESOLUTION attribute on the type of an
+ * end's 'driver)?  Of a net of several wires, any of them */
+static int net_by_type(const net_info_t *n)
+{
+    for (const net_info_t *w = n; w; w = w->next_wire) {
+        for (int i = 0; i < w->n_endpoints; i++) {
+            if (strstr(w->endpoints[i].type_attrs, "RESOLUTION=") != NULL)
+                return 1;
+        }
+    }
+    return 0;
+}
 static int g_spelled = 0;   /* pins that are on a net by their spelling */
 #define MAX_SPELLED_SHOWN 8
+static int g_cut = 0;       /* names too long to keep */
 static int g_depth = 0;
 static char g_design_name[MAX_NAME] = {0};
 
@@ -213,18 +289,210 @@ static void vhpi_to_ename(const char *vhpi_full, char *ename, size_t esz)
     *dst = '\0';
 }
 
-static net_info_t *find_or_create_net(const char *name)
+/*
+ * A name of nvc's (`len` characters of it) as an ename, in a buffer of the
+ * plugin's.  One that does not fit is kept as its beginning and a number
+ * made of all of it, which stands for the rest: the pins of one net still
+ * have one name for it, and two long names that begin alike are two names
+ * (cut short, as such a name once was, they were one net).  The result is
+ * then no path that nvc knows a signal by; the whole ename is returned for
+ * that, to be freed by the caller (NULL if the name fits, or if there is no
+ * memory for it).
+ */
+static char *fit_ename(const char *vhpi_name, size_t len, char *dst,
+                       size_t dstsz)
+{
+    char *raw = malloc(len + 1);
+    char *whole = malloc(len + 3);
+    if (!raw || !whole) {
+        free(raw);
+        free(whole);
+        safe_copy(dst, "?", dstsz);
+        return NULL;
+    }
+    memcpy(raw, vhpi_name, len);
+    raw[len] = '\0';
+    vhpi_to_ename(raw, whole, len + 3);
+    free(raw);
+
+    const size_t elen = strlen(whole);
+    if (elen < dstsz) {
+        memcpy(dst, whole, elen + 1);
+        free(whole);
+        return NULL;
+    }
+
+    unsigned long long h = 1469598103934665603ULL;   /* FNV-1a */
+    for (const unsigned char *p = (const unsigned char *)whole; *p; p++) {
+        h ^= *p;
+        h *= 1099511628211ULL;
+    }
+
+    const size_t keep = dstsz - 1 - 18;   /* '~', sixteen digits, '~' */
+    memcpy(dst, whole, keep);
+    snprintf(dst + keep, dstsz - keep, "~%016llx~", h);
+    return whole;
+}
+
+/* The net that has this name, or that is reached through what has it */
+static net_info_t *find_net(const char *name)
 {
     for (net_info_t *n = g_nets; n; n = n->next) {
         if (streqi(n->net_name, name))
             return n;
+        for (int i = 0; i < n->n_aliases; i++)
+            if (streqi(n->aliases[i], name))
+                return n;
     }
+    return NULL;
+}
+
+static net_info_t *create_net(const char *name)
+{
     net_info_t *n = calloc(1, sizeof(*n));
     if (!n) { resolver_printf("resolver: out of memory"); return NULL; }
     safe_copy(n->net_name, name, sizeof(n->net_name));
     n->next = g_nets;
     g_nets = n;
     return n;
+}
+
+/* One more name that a net is reached by (nothing if it has it already) */
+static void net_add_alias(net_info_t *net, const char *name)
+{
+    if (streqi(net->net_name, name))
+        return;
+    for (int i = 0; i < net->n_aliases; i++)
+        if (streqi(net->aliases[i], name))
+            return;
+    char **v = realloc(net->aliases, (net->n_aliases + 1) * sizeof(*v));
+    char *copy = strdup(name);
+    if (!v || !copy) {
+        free(copy);
+        if (v) net->aliases = v;
+        resolver_printf("resolver: out of memory");
+        return;
+    }
+    net->aliases = v;
+    net->aliases[net->n_aliases++] = copy;
+}
+
+/* A net gets the name of where it ends; what it was called is kept as one
+ * of the names it is reached by.  (Only a net that no pin has given a name
+ * of the kernel's yet is renamed: it has no place in a signal yet, and
+ * the new name is none that it is known by, or the net would have been
+ * found by it.) */
+static void net_rename(net_info_t *net, const char *name)
+{
+    char old[MAX_NAME];
+    safe_copy(old, net->net_name, sizeof(old));
+    safe_copy(net->net_name, name, sizeof(net->net_name));
+    net->init_value[0] = '\0';   /* that of the signal of the new name */
+    free(net->long_name);        /* (the caller says if the new one is short for one) */
+    net->long_name = NULL;
+    net_add_alias(net, old);
+}
+
+/* One more pin on a net, all of it zero */
+static endpoint_t *net_new_endpoint(net_info_t *net)
+{
+    if (net->n_endpoints == net->cap_endpoints) {
+        const int cap = net->cap_endpoints ? 2 * net->cap_endpoints : 4;
+        endpoint_t *v = realloc(net->endpoints, cap * sizeof(*v));
+        if (!v) {
+            resolver_error("out of memory: a pin of net %s is left out",
+                           net->net_name);
+            return NULL;
+        }
+        net->endpoints = v;
+        net->cap_endpoints = cap;
+    }
+    endpoint_t *ep = &net->endpoints[net->n_endpoints++];
+    memset(ep, 0, sizeof(*ep));
+    return ep;
+}
+
+/* A net is no more */
+static void net_free(net_info_t *net)
+{
+    for (int i = 0; i < net->n_aliases; i++)
+        free(net->aliases[i]);
+    free(net->aliases);
+    free(net->endpoints);
+    free(net->long_name);
+    free(net);
+}
+
+/* Two nets that are one: the pins and the names of `from` go to `into`,
+ * and `from` is no more */
+static void net_merge(net_info_t *into, net_info_t *from)
+{
+    for (int i = 0; i < from->n_endpoints; i++) {
+        endpoint_t *ep = net_new_endpoint(into);
+        if (ep)
+            *ep = from->endpoints[i];
+    }
+    net_add_alias(into, from->net_name);
+    for (int i = 0; i < from->n_aliases; i++)
+        net_add_alias(into, from->aliases[i]);
+
+    for (net_info_t **pp = &g_nets; *pp; pp = &(*pp)->next) {
+        if (*pp == from) {
+            *pp = from->next;
+            break;
+        }
+    }
+    net_free(from);
+}
+
+/*
+ * The net of a pin.  `name` is its net as nvc names it, or as its actual
+ * is spelled; `hops` are the names of the ports that nvc's kernel reaches
+ * the net through from the pin (get_port_map_hops), if the kernel names it
+ * (kernel_named).
+ *
+ * A pin inside a module, on a port of it, is on the net of the signal that
+ * the port is mapped to, and so on outwards: the net is named by where it
+ * ends.  Another pin of the same wire may have a name for it from further
+ * in -- nvc could name its net only from its port map's actual, which
+ * stops at the port of the module that the pin is in.  So pins are on one
+ * net if they have ANY name of it in common: the net keeps every name it is
+ * reached by, and takes for its own the one where the kernel says it ends.
+ */
+static net_info_t *net_of_pin(const char *name, char **hops, int nhops,
+                              int kernel_named)
+{
+    net_info_t *net = find_net(name);
+    for (int i = 0; i < nhops; i++) {
+        net_info_t *other = find_net(hops[i]);
+        if (other == NULL || other == net)
+            continue;
+        else if (net == NULL)
+            net = other;
+        else if (other->kernel_named && !net->kernel_named) {
+            net_merge(other, net);
+            net = other;
+        }
+        else
+            net_merge(net, other);
+    }
+
+    if (net == NULL) {
+        net = create_net(name);
+        if (net == NULL)
+            return NULL;
+        net->kernel_named = kernel_named;
+    }
+    else if (kernel_named && !net->kernel_named) {
+        if (!streqi(net->net_name, name))
+            net_rename(net, name);
+        net->kernel_named = 1;
+    }
+
+    for (int i = 0; i < nhops; i++)
+        net_add_alias(net, hops[i]);
+    net_add_alias(net, name);
+    return net;
 }
 
 static int net_add_endpoint(net_info_t *net,
@@ -234,11 +502,9 @@ static int net_add_endpoint(net_info_t *net,
                             const char *mode,
                             const char *kind)
 {
-    if (net->n_endpoints >= MAX_ENDPOINTS) {
-        resolver_printf("resolver: too many endpoints on net %s", net->net_name);
+    endpoint_t *ep = net_new_endpoint(net);
+    if (ep == NULL)
         return -1;
-    }
-    endpoint_t *ep = &net->endpoints[net->n_endpoints++];
     safe_copy(ep->driver_ename, driver_ename, sizeof(ep->driver_ename));
     safe_copy(ep->receiver_ename, receiver_ename, sizeof(ep->receiver_ename));
     safe_copy(ep->type_name, type_name, sizeof(ep->type_name));
@@ -279,7 +545,11 @@ static void get_type_attrs(vhpiHandleT inst, const char *port_name,
  * region that declares it, and the part of it that is meant.  A signal
  * declared in a generate or a block statement is a net of that region, and
  * a different one in each iteration of a for-generate; an alias and a block
- * statement's port are followed to the signal they stand for.  nvc takes
+ * statement's port are followed to the signal they stand for, and so is a
+ * port of mode inout or in of the module that the instance is in, to the
+ * signal that the module's instance maps it to: a pin inside a module is on
+ * the net of the wire outside (a port of mode out is a net of its own, of
+ * which the wire outside has the value as that of a driver).  nvc takes
  * the part from what its kernel joined the port to, so an index that only
  * running the design gives and a slice ("V(7 downto 4)") are the elements
  * that are meant, also behind a conversion.  A name after a "~" is one
@@ -325,6 +595,27 @@ static const char *get_port_map_spans(vhpiHandleT inst)
     return fn ? (const char *)fn(inst) : NULL;
 }
 
+/*
+ * What the net of each port is reached through, through the nvc extension
+ * nvc_vhpi_get_port_map_hops: "FORMAL=name|name;...", for the ports whose
+ * net nvc names by what its kernel joined them to: the ports of the modules
+ * and blocks between the pin and its net, each as nvc_vhpi_get_port_map_nets
+ * would name it, the one that the pin's port map names first.  These are
+ * names that other pins of the same net may have for it (net_of_pin).
+ * NULL from an nvc without the extension.
+ */
+static const char *get_port_map_hops(vhpiHandleT inst)
+{
+    typedef const vhpiCharT *(*fn_t)(vhpiHandleT);
+    static fn_t fn = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        fn = (fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_get_port_map_hops");
+    }
+    return fn ? (const char *)fn(inst) : NULL;
+}
+
 /* A pin whose 'driver type carries a RESOLUTION attribute */
 static int port_type_resolved(vhpiHandleT inst, const char *port_name)
 {
@@ -361,7 +652,7 @@ static void read_net_init(net_info_t *net)
         return;  /* already read */
 
     /* Strip leading dot from ename for vhpi_handle_by_name */
-    const char *path = net->net_name;
+    const char *path = net->long_name ? net->long_name : net->net_name;
     if (*path == '.') path++;
 
     vhpiHandleT sig = vhpi_handle_by_name(path, NULL);
@@ -442,6 +733,54 @@ static int portmap_lookup(const char *portmap, const char *formal_name,
     return 0;
 }
 
+/*
+ * Where the actual of a formal starts in a port map string of nvc's
+ * ("FORMAL1=ACTUAL1;FORMAL2=..."), or NULL; it ends at the next ';' or at
+ * the end of the string.  For what may be longer than a buffer.
+ */
+static const char *portmap_find(const char *portmap, const char *formal_name)
+{
+    if (!portmap || !formal_name) return NULL;
+
+    const size_t flen = strlen(formal_name);
+    for (const char *p = portmap; *p; ) {
+        const char *eq = strchr(p, '=');
+        if (!eq) break;
+
+        if ((size_t)(eq - p) == flen && strncasecmp(p, formal_name, flen) == 0)
+            return eq + 1;
+
+        const char *semi = strchr(eq + 1, ';');
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return NULL;
+}
+
+/* A name that is too long to keep is not kept in part: cut short, it could
+ * be the name of something else */
+static void name_cut(const char *what, const char *inst, const char *port,
+                     size_t len)
+{
+    if (++g_cut <= MAX_SPELLED_SHOWN)
+        resolver_warning("%s of %s.%s has %zu characters, more than the %d "
+                         "that are kept: it is left out", what, inst, port,
+                         len, MAX_NAME - 1);
+}
+
+/* The same of a pin: its name is that of its instance, which is as long as
+ * the instance is deep in the design.  A pin under a name that does not
+ * fit is on no net, and that is said */
+static int g_long_path = 0;   /* in a region whose name does not fit */
+
+static void path_cut(const char *prefix, const char *name)
+{
+    if (++g_cut <= MAX_SPELLED_SHOWN)
+        resolver_warning("the name of %s, below %.64s..., has more than the "
+                         "%d characters that are kept: it is left out, and "
+                         "is on no net", name, prefix, MAX_NAME - 1);
+}
+
 /* ---------- Hierarchy walker ---------- */
 
 static const char *get_name(vhpiHandleT h)
@@ -510,7 +849,10 @@ static void get_type_info(vhpiHandleT sig, char *sig_type_buf, size_t stbufsz,
  * A net is named by the signal that the pin's actual stands for, where it
  * is declared, and the part of it that is meant: nvc says which that is
  * (get_port_map_nets), a signal of the architecture, of a generate or block
- * statement between it and the instance, or of a package.  Where nvc names
+ * statement between it and the instance, of a package, or -- through the
+ * ports of the modules around the instance -- of an architecture further
+ * out.  The names of those ports are names of the net too (net_of_pin):
+ * another pin may have one of them for its net.  Where nvc names
  * none (its kernel joined the port to no one part of a signal and the
  * actual as written leads to none: a pin behind a conversion to a record,
  * on an element of an alias of a slice), the actual is known by its
@@ -566,6 +908,13 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
             continue;
         }
 
+        if (g_long_path
+            || strlen(path_prefix) + 1 + strlen(inst_lower) >= MAX_NAME) {
+            path_cut(path_prefix, inst_lower);
+            vhpi_release_handle(inst);
+            continue;
+        }
+
         /* Get port map from NVC extension */
         const vhpiCharT *portmap =
             (const vhpiCharT *)nvc_vhpi_get_port_map(inst);
@@ -579,16 +928,20 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
         indent();
         resolver_printf("    portmap: %s", (const char *)portmap);
 
-        /* The net of each port (NULL: an nvc that cannot say), kept: the
-         * string is nvc's until it is asked for the spans */
+        /* The net of each port (NULL: an nvc that cannot say), where in
+         * its object it is, and what it is reached through.  Each string
+         * is nvc's until the next is asked for, so the first two are kept */
         const char *nets_now = get_port_map_nets(inst);
         char *nets = nets_now ? strdup(nets_now) : NULL;
-        const char *spans = get_port_map_spans(inst);
+        const char *spans_now = get_port_map_spans(inst);
+        char *spans = spans_now ? strdup(spans_now) : NULL;
+        const char *hops = get_port_map_hops(inst);
 
         /* Scan inout ports, using port map to identify actual signals */
         vhpiHandleT piter = vhpi_iterator(vhpiPortDecls, inst);
         if (!piter) {
             free(nets);
+            free(spans);
             vhpi_release_handle(inst);
             continue;
         }
@@ -630,6 +983,13 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
             for (char *c = port_lower; *c; c++)
                 *c = tolower((unsigned char)*c);
 
+            /* (".<port>.driver" after the instance's name) */
+            if (strlen(inst_ename) + strlen(port_lower) + 9 > MAX_NAME) {
+                path_cut(inst_ename, port_lower);
+                vhpi_release_handle(port);
+                continue;
+            }
+
             /* Look up actual signal from port map */
             char actual[MAX_NAME];
             if (!portmap_lookup((const char *)portmap, port_name,
@@ -655,17 +1015,50 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
              * iteration of a generate; else sig_prefix + "." + actual */
             char net_full[MAX_NAME];
             char net_name[MAX_NAME];
+            char *net_whole = NULL;   /* what net_name is short for */
             int unsure = 0, unnamed = 0;
             if (is_open)
                 snprintf(net_name, sizeof(net_name), "%s.%s.open",
                          inst_ename, port_lower);
             else if (nets && portmap_lookup(nets, port_name,
                                             net_full, sizeof(net_full))
-                     && net_full[0] != '\0') {
+                     && net_full[0] != '\0'
+                     && strcspn(portmap_find(nets, port_name), ";")
+                        < sizeof(net_full) - 1) {
                 unsure = net_full[0] == '~';
                 vhpi_to_ename(net_full + unsure, net_name, sizeof(net_name));
             }
+            else if (portmap_find(nets, port_name) != NULL
+                     && strcspn(portmap_find(nets, port_name), ";")
+                        >= sizeof(net_full) - 1) {
+                /* A name of nvc's that is too long to keep.  The net of
+                 * a switch is known by a name that is short for it
+                 * (fit_ename), and nvc finds its signal by the whole one.
+                 * A net that a resolver in VHDL has to name cannot be: its
+                 * pin is left out.  (Named by how its actual is spelled
+                 * instead, or by its name cut short, it would be on one
+                 * net with every pin whose long name begins alike.) */
+                const char *nn = portmap_find(nets, port_name);
+                const size_t nlen = strcspn(nn, ";");
+                if (by_type) {
+                    name_cut("the name of the net", inst_ename, port_lower,
+                             nlen);
+                    vhpi_release_handle(port);
+                    continue;
+                }
+                unsure = nn[0] == '~';
+                net_whole = fit_ename(nn + unsure, nlen - unsure, net_name,
+                                      sizeof(net_name));
+            }
             else {
+                /* A name that the plugin makes itself and that is too long
+                 * to keep: the pin is left out of its net */
+                if (strlen(sig_prefix) + 1 + strlen(actual)
+                    >= sizeof(net_name)) {
+                    path_cut(sig_prefix, actual);
+                    vhpi_release_handle(port);
+                    continue;
+                }
                 unnamed = nets != NULL;
                 snprintf(net_name, sizeof(net_name), "%s.%s",
                          sig_prefix, actual);
@@ -702,16 +1095,60 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
             snprintf(rcv_ename, sizeof(rcv_ename), "%s.%s.other",
                      inst_ename, port_lower);
 
+            /* Where in its object the net is: nvc says so of the nets
+             * that it names by what its kernel joined the port to */
+            char span[96];
+            unsigned long long sp_obj = 0, sp_off = 0, sp_width = 0;
+            const int kernel_named = !is_open && spans
+                && portmap_lookup(spans, port_name, span, sizeof(span))
+                && sscanf(span, "%llx,%llu,%llu", &sp_obj, &sp_off,
+                          &sp_width) == 3;
+
+            /* The ports that the net is reached through, as names: each
+             * one whole, or not at all (the list is as long as the pin is
+             * deep in the design, times the length of a name).  The unit
+             * separator is between them, which no name has */
+            char hop_names[MAX_HOPS][MAX_NAME];
+            char *hop_v[MAX_HOPS];
+            int nhops = 0;
+            int ends_at_port = 0;
+            const char *hl = kernel_named ? portmap_find(hops, port_name) : NULL;
+            while (hl != NULL && *hl != '\0' && *hl != ';') {
+                const size_t len = strcspn(hl, "\x1f;");
+                if (len == 1 && *hl == '!')
+                    ends_at_port = 1;   /* (no name: nvc says where the net ends) */
+                else if (len > 0 && nhops < MAX_HOPS) {
+                    /* (one that is too long as the net's own name would
+                     * be: another pin has the same short name for it) */
+                    free(fit_ename(hl, len, hop_names[nhops], MAX_NAME));
+                    hop_v[nhops] = hop_names[nhops];
+                    nhops++;
+                }
+                hl += len;
+                if (*hl == '\x1f')
+                    hl++;
+            }
+
             /* Group by actual signal: all tran ports connecting
              * to the same signal form one resolution group */
-            net_info_t *net = find_or_create_net(net_name);
+            net_info_t *net = net_of_pin(net_name, hop_v, nhops,
+                                         kernel_named);
+            if (net && net_whole && !net->long_name
+                && streqi(net->net_name, net_name)) {
+                net->long_name = net_whole;
+                net_whole = NULL;
+            }
+            free(net_whole);
             if (net) {
-                char span[96];
-                if (!is_open && !net->has_span && spans
-                    && portmap_lookup(spans, port_name, span, sizeof(span))
-                    && sscanf(span, "%llx,%llu,%llu", &net->span_obj,
-                              &net->span_off, &net->span_width) == 3)
+                if (ends_at_port && streqi(net->net_name, net_name))
+                    net->ends_at_port = 1;
+                if (kernel_named && !net->has_span
+                    && streqi(net->net_name, net_name)) {
+                    net->span_obj = sp_obj;
+                    net->span_off = sp_off;
+                    net->span_width = sp_width;
                     net->has_span = 1;
+                }
                 read_net_init(net);
                 char kind_lower[24];
                 safe_copy(kind_lower, entity_name ? entity_name : "",
@@ -725,7 +1162,7 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
                                    MAX_VAL);
                 indent();
                 resolver_printf("    port %s -> actual=%s net=%s init=%s",
-                             port_name, actual, net_name,
+                             port_name, actual, net->net_name,
                              net->init_value);
                 resolver_printf("      drv=%s rcv=%s", drv_ename, rcv_ename);
             }
@@ -734,6 +1171,7 @@ static void scan_instances(vhpiHandleT region, const char *path_prefix,
         }
         vhpi_release_handle(piter);
         free(nets);
+        free(spans);
         vhpi_release_handle(inst);
     }
     vhpi_release_handle(iter);
@@ -784,9 +1222,16 @@ static void walk_hierarchy(vhpiHandleT region, const char *path_prefix,
             else
                 sub_sig_prefix = sig_prefix;  /* generate/block: same scope */
 
+            /* (a name that does not fit: what is below it is still
+             * looked at, to say what is left out) */
+            const int too_long =
+                strlen(path_prefix) + 1 + strlen(sub_lower) >= MAX_NAME;
+
+            g_long_path += too_long;
             g_depth++;
             walk_hierarchy(sub, sub_path, sub_sig_prefix);
             g_depth--;
+            g_long_path -= too_long;
             vhpi_release_handle(sub);
         }
         vhpi_release_handle(riter);
@@ -794,6 +1239,543 @@ static void walk_hierarchy(vhpiHandleT region, const char *path_prefix,
 }
 
 /* ---------- Analysis ---------- */
+
+/* The primitives that join their two ends A and B: a switch or an alias */
+static int is_switch_kind(const char *kind)
+{
+    static const char *kinds[] = {
+        "sv_tran", "sv_tranif0", "sv_tranif1",
+        "sv_rtran", "sv_rtranif0", "sv_rtranif1", "sv_alias", NULL
+    };
+    for (const char **k = kinds; *k; k++)
+        if (strcmp(kind, *k) == 0)
+            return 1;
+    return 0;
+}
+
+/* The length of the instance's path in "<instance>.<port>.driver" */
+static size_t pin_instance_len(const char *driver_ename)
+{
+    const char *end = strrchr(driver_ename, '.');
+    if (end == NULL || strcmp(end, ".driver") != 0)
+        return 0;
+    const char *p = end;
+    while (p > driver_ename && p[-1] != '.')
+        p--;
+    return p > driver_ename ? (size_t)(p - 1 - driver_ename) : 0;
+}
+
+/*
+ * A switch whose two ends are on one net joins that net to itself, which
+ * is nothing.  Left on the net, each end would say what the other hears:
+ * the two keep each other's last value up after every driver has let go,
+ * and the net stays at it.  The two ports of a module that has a switch
+ * between them may well be mapped to one signal, so the ends of such a
+ * switch are taken off their net here, and a net that had nothing else on
+ * it is no net.  (A pin that only reads, a switch's control, stays.)
+ */
+static void drop_shorted_switches(void)
+{
+    for (net_info_t **pp = &g_nets; *pp; ) {
+        net_info_t *n = *pp;
+        int dropped = 0;
+
+        for (int i = 0; i < n->n_endpoints; i++) {
+            const endpoint_t *a = &n->endpoints[i];
+            const size_t len = pin_instance_len(a->driver_ename);
+            if (len == 0 || !is_switch_kind(a->kind) || a->gone
+                || strcmp(a->mode, "in") == 0)
+                continue;
+
+            for (int j = i + 1; j < n->n_endpoints; j++) {
+                const endpoint_t *b = &n->endpoints[j];
+                if (strcmp(b->mode, "in") == 0 || b->gone
+                    || pin_instance_len(b->driver_ename) != len
+                    || strncmp(a->driver_ename, b->driver_ename, len) != 0)
+                    continue;
+
+                resolver_printf("resolver: the two ends of %.*s are on one "
+                                "net, %s: the switch is left out of it",
+                                (int)len, a->driver_ename, n->net_name);
+                memmove(&n->endpoints[j], &n->endpoints[j + 1],
+                        (n->n_endpoints - j - 1) * sizeof(endpoint_t));
+                n->n_endpoints--;
+                memmove(&n->endpoints[i], &n->endpoints[i + 1],
+                        (n->n_endpoints - i - 1) * sizeof(endpoint_t));
+                n->n_endpoints--;
+                dropped = 1;
+                i--;
+                break;
+            }
+        }
+
+        if (dropped && net_live_ends(n) == 0 && !n->shorted) {
+            *pp = n->next;
+            net_free(n);
+        }
+        else
+            pp = &n->next;
+    }
+}
+
+/* An end of a switch, by the instance that the switch is */
+typedef struct {
+    const char *inst;
+    size_t      len;
+    net_info_t *net;
+    int         idx;
+} switch_end_t;
+
+static int switch_end_cmp(const void *a, const void *b)
+{
+    const switch_end_t *x = a, *y = b;
+    if (x->len != y->len)
+        return x->len < y->len ? -1 : 1;
+    return memcmp(x->inst, y->inst, x->len);
+}
+
+static int short_class(int *parent, int k)
+{
+    while (parent[k] != k) {
+        parent[k] = parent[parent[k]];
+        k = parent[k];
+    }
+    return k;
+}
+
+/* A pin that is left open is a net of its own, named so (scan_instances) */
+static int is_open_net(const net_info_t *n)
+{
+    const size_t len = strlen(n->net_name);
+    return !n->kernel_named && len > 5
+        && strcmp(n->net_name + len - 5, ".open") == 0;
+}
+
+/*
+ * A short (sv_alias) is no switch: the wires on its two ends are one wire.
+ * The nets of its two ends are one net from here on -- every pin of both
+ * hears what all the others on either say, and what drives one of the
+ * wires is on the other in the same cycle, as on one wire.  (As two nets
+ * with a process between them, which is all that the short's architecture
+ * can be, a value took a cycle to cross, and a driver that was handed over
+ * from one side to the other left both at the value in between for that
+ * cycle.)
+ *
+ * The nets stay the wires that they are, each with its signal and its
+ * pins: they are handed to the resolver generator as one net
+ * (build_net_dict), and to the kernel's solver each as a wire, with the
+ * shorts between them (stitch_register_class) -- which may be taken out
+ * and put in while the simulation runs.  The short's own two pins are no
+ * ends of anything any more: they stay on their wires only for the kernel
+ * to follow, from each to the wire's signal (a port of mode out on the way
+ * is a member of the wire, as it is on the way from a switch).  A short with
+ * an end left open joins nothing.
+ *
+ * Called when the pins are all on their nets, before the switches are
+ * looked at.
+ */
+static void join_shorts(void)
+{
+    int n_ends = 0, n_nets = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        n_nets++;
+        for (int i = 0; i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            n_ends += !ep->is_signal && strcmp(ep->kind, "sv_alias") == 0
+                && strcmp(ep->mode, "in") != 0
+                && pin_instance_len(ep->driver_ename) > 0;
+        }
+    }
+    if (n_ends < 2)
+        return;
+
+    net_info_t **nets = malloc(n_nets * sizeof(*nets));
+    int *parent = malloc(n_nets * sizeof(*parent));
+    int *best = malloc(n_nets * sizeof(*best));
+    int *size = calloc(n_nets, sizeof(*size));
+    switch_end_t *v = malloc(n_ends * sizeof(*v));
+    short_t *shorts = malloc((n_ends / 2 + 1) * sizeof(*shorts));
+    if (!nets || !parent || !best || !size || !v || !shorts) {
+        resolver_error("out of memory: the shorts join nothing");
+        free(nets);
+        free(parent);
+        free(best);
+        free(size);
+        free(v);
+        free(shorts);
+        return;
+    }
+
+    n_nets = n_ends = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        for (int i = 0; i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            const size_t len = pin_instance_len(ep->driver_ename);
+            if (ep->is_signal || len == 0 || strcmp(ep->kind, "sv_alias") != 0
+                || strcmp(ep->mode, "in") == 0)
+                continue;
+            /* (idx: the number of the net here, not that of the end) */
+            v[n_ends++] = (switch_end_t){ ep->driver_ename, len, n, n_nets };
+        }
+        parent[n_nets] = n_nets;
+        best[n_nets] = -1;
+        nets[n_nets++] = n;
+    }
+    qsort(v, n_ends, sizeof(*v), switch_end_cmp);
+
+    /* The two ends of each short: their nets are one */
+    for (int i = 0; i < n_ends; ) {
+        int j = i + 1;
+        while (j < n_ends && switch_end_cmp(&v[i], &v[j]) == 0)
+            j++;
+
+        if (j - i == 2) {
+            net_info_t *a = v[i].net, *b = v[i + 1].net;
+
+            /* (the ends themselves, by their names) */
+            for (int e = i; e < j; e++) {
+                net_info_t *n = v[e].net;
+                for (int x = 0; x < n->n_endpoints; x++) {
+                    if (n->endpoints[x].driver_ename == v[e].inst)
+                        n->endpoints[x].gone = 1;
+                }
+            }
+
+            if (is_open_net(a) || is_open_net(b))
+                resolver_printf("resolver: the short %.*s has an end left "
+                                "open: it joins nothing", (int)v[i].len,
+                                v[i].inst);
+            else if (a != b) {
+                const int ra = short_class(parent, v[i].idx);
+                const int rb = short_class(parent, v[i + 1].idx);
+                if (ra != rb)
+                    parent[rb] = ra;
+
+                short_t *sh = &shorts[g_n_shorts++];
+                snprintf(sh->inst, sizeof(sh->inst), "%.*s", (int)v[i].len,
+                         v[i].inst);
+                sh->a = a;
+                sh->b = b;
+                resolver_printf("resolver: %.*s is a short: %s and %s are "
+                                "one net", (int)v[i].len, v[i].inst,
+                                a->net_name, b->net_name);
+            }
+            else
+                resolver_printf("resolver: the two ends of the short %.*s "
+                                "are on one net, %s", (int)v[i].len,
+                                v[i].inst, a->net_name);
+        }
+        else if (j - i > 2) {
+            /* More than two pins by the name of one short: two shorts
+             * whose names differ in capitals only are one name here (the
+             * plugin has every name in small letters).  Which pin is of
+             * which is not told: they join nothing, which is said */
+            resolver_warning("%d pins are by the name of one short, %.*s "
+                             "(names that differ in capitals only are one "
+                             "name to the resolver): the shorts of that "
+                             "name join nothing", j - i, (int)v[i].len,
+                             v[i].inst);
+            for (int e = i; e < j; e++) {
+                net_info_t *n = v[e].net;
+                for (int x = 0; x < n->n_endpoints; x++) {
+                    if (n->endpoints[x].driver_ename == v[e].inst)
+                        n->endpoints[x].gone = 1;
+                }
+            }
+        }
+        /* (an instance with one end only is none of ours: its end stays
+         * as it is) */
+
+        i = j;
+    }
+    free(v);
+
+    /* A net of several wires is known by the one of them that nvc names by
+     * a signal, the first by its name if there are several */
+    for (int k = 0; k < n_nets; k++) {
+        const int r = short_class(parent, k);
+        const net_info_t *b = best[r] < 0 ? NULL : nets[best[r]];
+        size[r]++;
+        if (b == NULL || nets[k]->kernel_named > b->kernel_named
+            || (nets[k]->kernel_named == b->kernel_named
+                && strcmp(nets[k]->net_name, b->net_name) < 0))
+            best[r] = k;
+    }
+    for (int k = 0; k < n_nets; k++) {
+        const int r = short_class(parent, k);
+        if (size[r] > 1)
+            nets[k]->shorted = nets[best[r]];
+    }
+
+    /* The wires of each such net in a list, in the order of the nets, from
+     * the one that the net is known by; and its shorts */
+    for (int k = 0; k < n_nets; k++) {
+        net_info_t *w = nets[k], *r = w->shorted;
+        if (r == w) {
+            if (w->last_wire == NULL)
+                w->last_wire = w;
+        }
+        else if (r != NULL) {
+            if (r->last_wire == NULL)
+                r->last_wire = r;
+            r->last_wire->next_wire = w;
+            r->last_wire = w;
+        }
+    }
+    for (int k = g_n_shorts - 1; k >= 0; k--) {
+        net_info_t *r = shorts[k].a->shorted;
+        shorts[k].next = r->first_short;
+        r->first_short = k + 1;
+    }
+
+    /* A net that had nothing but ends of shorts on it, and is no wire of a
+     * net of several, is no net */
+    for (int k = 0; k < n_nets; k++) {
+        net_info_t *n = nets[k];
+        if (net_live_ends(n) > 0 || n->shorted)
+            continue;
+        for (net_info_t **pp = &g_nets; *pp; pp = &(*pp)->next) {
+            if (*pp == n) {
+                *pp = n->next;
+                break;
+            }
+        }
+        net_free(n);
+    }
+
+    if (g_n_shorts > 0)
+        g_shorts = shorts;
+    else
+        free(shorts);
+
+    free(nets);
+    free(parent);
+    free(best);
+    free(size);
+}
+
+/*
+ * A switch whose two ends are on two wires that a short joins is a switch
+ * with both its ends on one net: nothing, as drop_shorted_switches has it.
+ * It is left out of the net that the generator is handed.  Its ends stay
+ * on their wires for the kernel's solver, which finds the same while the
+ * short is there (stitch_group), and has the switch between two nets again
+ * when the short is taken out.
+ */
+static void drop_switches_across_shorts(void)
+{
+    if (g_n_shorts == 0)
+        return;
+
+    int n_ends = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        for (int i = 0; n->shorted && i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            n_ends += !ep->is_signal && is_switch_kind(ep->kind) && !ep->gone
+                && strcmp(ep->mode, "in") != 0
+                && pin_instance_len(ep->driver_ename) > 0;
+        }
+    }
+    if (n_ends < 2)
+        return;
+
+    switch_end_t *v = malloc(n_ends * sizeof(*v));
+    if (!v)
+        return;
+    n_ends = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        for (int i = 0; n->shorted && i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            const size_t len = pin_instance_len(ep->driver_ename);
+            if (ep->is_signal || len == 0 || !is_switch_kind(ep->kind)
+                || ep->gone || strcmp(ep->mode, "in") == 0)
+                continue;
+            v[n_ends++] = (switch_end_t){ ep->driver_ename, len, n, i };
+        }
+    }
+    qsort(v, n_ends, sizeof(*v), switch_end_cmp);
+
+    for (int i = 0; i + 1 < n_ends; i++) {
+        if (switch_end_cmp(&v[i], &v[i + 1]) != 0)
+            continue;
+        if (i + 2 < n_ends && switch_end_cmp(&v[i], &v[i + 2]) == 0) {
+            while (i + 1 < n_ends && switch_end_cmp(&v[i], &v[i + 1]) == 0)
+                i++;
+            continue;
+        }
+        if (v[i].net != v[i + 1].net
+            && short_rep(v[i].net) == short_rep(v[i + 1].net)) {
+            resolver_printf("resolver: the two ends of %.*s are on one "
+                            "net, %s, by a short: the switch is nothing "
+                            "while that is there", (int)v[i].len, v[i].inst,
+                            short_rep(v[i].net)->net_name);
+            v[i].net->endpoints[v[i].idx].across = 1;
+            v[i + 1].net->endpoints[v[i + 1].idx].across = 1;
+        }
+        i++;
+    }
+    free(v);
+}
+
+static net_info_t *net_joined(net_info_t *n)
+{
+    while (n->joined != NULL) {
+        if (n->joined->joined != NULL)
+            n->joined = n->joined->joined;   /* (shorter next time) */
+        n = n->joined;
+    }
+    return n;
+}
+
+/*
+ * The switches between nets.  Each end of a switch hears its net without
+ * what it says itself, and says that on the net of its other end: on a
+ * tree of nets nothing comes back to where it came from.
+ *
+ * Two switches between the same two nets (two in parallel, the two halves
+ * of a transmission gate) are no tree: each would pass on what the other
+ * brought, and a value would go round between the two nets and stay after
+ * its driver let go.  The ends on a net of the switches that go to one and
+ * the same other net are a group: what one of them hears leaves out what
+ * all of them say.  The kernel's solver makes the groups (stitch_group),
+ * and makes them anew when a short joins nets or parts them; it is told,
+ * for each end of a switch, the wire that the other end is on.
+ *
+ * That is exact for any number of switches between two nets, and so for
+ * every design whose nets are a tree once each such bundle counts as one
+ * link.  A ring through three or more nets is none: what goes round it is
+ * not told from what is driven onto it, where the switches are processes.
+ * That is said (ring_report: a warning; a note where the kernel's solver
+ * passes the values through all the switches itself, and solves the nets
+ * of a ring as a whole).
+ *
+ * Called when the nets are all there and no pin is added any more.
+ */
+static int g_rings = 0;
+static const net_info_t *g_ring_a = NULL, *g_ring_b = NULL;
+
+static void group_switches(void)
+{
+    int n_ends = 0, id = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        n->joined = NULL;
+        n->id = id++;
+        for (int i = 0; i < n->n_endpoints; i++) {
+            endpoint_t *ep = &n->endpoints[i];
+            ep->other = NULL;
+            ep->other_wire = NULL;
+            ep->pair_first = 0;
+            n_ends += !ep->is_signal && is_switch_kind(ep->kind) && !ep->gone
+                && strcmp(ep->mode, "in") != 0;
+        }
+    }
+    if (n_ends < 2)
+        return;
+
+    switch_end_t *v = malloc(n_ends * sizeof(*v));
+    if (!v)
+        return;
+    n_ends = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        for (int i = 0; i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            const size_t len = pin_instance_len(ep->driver_ename);
+            if (ep->is_signal || len == 0 || !is_switch_kind(ep->kind)
+                || ep->gone || strcmp(ep->mode, "in") == 0)
+                continue;
+            v[n_ends++] = (switch_end_t){ ep->driver_ename, len, n, i };
+        }
+    }
+    qsort(v, n_ends, sizeof(*v), switch_end_cmp);
+
+    /* The two ends of each switch: the net of the other one */
+    for (int i = 0; i + 1 < n_ends; i++) {
+        if (switch_end_cmp(&v[i], &v[i + 1]) != 0)
+            continue;
+        if (i + 2 < n_ends && switch_end_cmp(&v[i], &v[i + 2]) == 0) {
+            /* (more than two ends by one name: no switch of ours) */
+            while (i + 1 < n_ends && switch_end_cmp(&v[i], &v[i + 1]) == 0)
+                i++;
+            continue;
+        }
+        /* (the net of the other end: the one that its wire is part of) */
+        v[i].net->endpoints[v[i].idx].other = short_rep(v[i + 1].net);
+        v[i].net->endpoints[v[i].idx].other_wire = v[i + 1].net;
+        v[i].net->endpoints[v[i].idx].pair_first = 1;
+        v[i + 1].net->endpoints[v[i + 1].idx].other = short_rep(v[i].net);
+        v[i + 1].net->endpoints[v[i + 1].idx].other_wire = v[i].net;
+        i++;
+    }
+    free(v);
+
+    /* The nets that switches join, any number of switches between two of
+     * them as one link: are they a tree? */
+    int rings = 0;
+    const net_info_t *ring_a = NULL, *ring_b = NULL;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        net_info_t *me = short_rep(n);
+        for (int i = 0; i < n->n_endpoints; i++) {
+            endpoint_t *ep = &n->endpoints[i];
+            if (ep->other == NULL || ep->other == me)
+                continue;
+
+            /* Each pair of nets once, from the first end of the lower
+             * one that is a switch to the other: are the two joined
+             * already, some other way round?  (Of a net of several wires,
+             * the first end of the first of its wires that has one.) */
+            int first = me < ep->other;
+            for (int j = 0; first && j < i; j++)
+                first = n->endpoints[j].other != ep->other;
+            for (net_info_t *w = me; first && me->shorted && w != n;
+                 w = w->next_wire) {
+                for (int j = 0; first && j < w->n_endpoints; j++)
+                    first = w->endpoints[j].other != ep->other;
+            }
+            if (first) {
+                net_info_t *a = net_joined(me), *b = net_joined(ep->other);
+                if (a != b)
+                    a->joined = b;
+                else if (rings++ == 0) {
+                    ring_a = me;
+                    ring_b = ep->other;
+                }
+            }
+        }
+    }
+
+    /* (said when it is known whose the switches are: ring_report) */
+    g_rings = rings;
+    g_ring_a = ring_a;
+    g_ring_b = ring_b;
+}
+
+/*
+ * What is said of the rings that group_switches found.  Where the kernel's
+ * solver passes the values through every switch itself, the nets of a ring
+ * are solved as a whole, each time something changes on them: nothing goes
+ * round.  A switch that is left to its process passes on what it heard a
+ * cycle ago, whatever that was made of.
+ */
+static void ring_report(int solver_has_all)
+{
+    if (g_rings == 0)
+        return;
+
+    if (solver_has_all)
+        resolver_printf("resolver: switches join nets in a ring, %d time(s): "
+                        "%s and %s are joined through other nets as well as "
+                        "by a switch between them.  The kernel's solver "
+                        "solves the nets of a ring as a whole", g_rings,
+                        g_ring_a->net_name, g_ring_b->net_name);
+    else
+        resolver_warning("switches join nets in a ring, %d time(s): %s and "
+                         "%s are joined through other nets as well as by a "
+                         "switch between them.  What goes round a ring is "
+                         "not told from what is driven onto it, and may "
+                         "stay on it after its driver let go", g_rings,
+                         g_ring_a->net_name, g_ring_b->net_name);
+    g_rings = 0;
+}
 
 static int span_cmp(const void *a, const void *b)
 {
@@ -823,6 +1805,9 @@ static void check_spans(void)
     if (g_spelled > MAX_SPELLED_SHOWN)
         resolver_warning("%d more pins are on a net by the spelling of "
                          "their actual", g_spelled - MAX_SPELLED_SHOWN);
+    if (g_cut > MAX_SPELLED_SHOWN)
+        resolver_warning("%d more names are too long to keep",
+                         g_cut - MAX_SPELLED_SHOWN);
 
     int n = 0;
     for (net_info_t *p = g_nets; p; p = p->next)
@@ -848,7 +1833,7 @@ static void check_spans(void)
             continue;
         }
         if (c->span_off < reach->span_off + reach->span_width
-            && ++found <= 8)
+            && short_rep(c) != short_rep(reach) && ++found <= 8)
             resolver_warning("nets %s and %s share scalars of one signal "
                              "and are resolved apart", reach->net_name,
                              c->net_name);
@@ -865,7 +1850,9 @@ static void check_spans(void)
 static void analyze_nets(void)
 {
     for (net_info_t *n = g_nets; n; n = n->next) {
-        if (n->n_endpoints >= 1) {
+        /* A net that was renamed since (net_of_pin) starts as its signal does */
+        read_net_init(n);
+        if (n->n_endpoints >= 1 || n->shorted) {
             /* Always add the net signal itself as a read-only driver
              * endpoint.  This captures contributions from non-tran
              * entities (e.g., bufif1, continuous assigns) that also
@@ -875,8 +1862,8 @@ static void analyze_nets(void)
              * For nets without an external non-tran driver, the signal
              * value will be 'U' (harmless -- gets filtered by resolver).
              */
-            if (n->n_endpoints < MAX_ENDPOINTS) {
-                endpoint_t *ep = &n->endpoints[n->n_endpoints++];
+            endpoint_t *ep = net_new_endpoint(n);
+            if (ep != NULL) {
                 safe_copy(ep->driver_ename, n->net_name,
                           sizeof(ep->driver_ename));
                 ep->receiver_ename[0] = '\0';
@@ -885,7 +1872,7 @@ static void analyze_nets(void)
                  * resolver assigns between this signal and a tran/alias port's
                  * driver/other (integer-based logic3d), so a std_logic signal
                  * would be a type mismatch (STD_LOGIC vs INTEGER). */
-                const char *path = n->net_name;
+                const char *path = n->long_name ? n->long_name : n->net_name;
                 if (*path == '.') path++;
                 vhpiHandleT sh = vhpi_handle_by_name(path, NULL);
                 if (sh) {
@@ -1425,6 +2412,15 @@ static void python_fini(void)
         Py_Finalize();
 }
 
+/* The wires of the net that is known by `net`, one after the other: `net`
+ * itself, then the others in the order of the list (NULL after the last) */
+static const net_info_t *net_next_wire(const net_info_t *net,
+                                       const net_info_t *w)
+{
+    (void)net;
+    return w->next_wire;
+}
+
 static PyObject *build_net_dict(const net_info_t *net)
 {
     PyObject *d = PyDict_New();
@@ -1433,12 +2429,22 @@ static PyObject *build_net_dict(const net_info_t *net)
     PyDict_SetItemString(d, "net_name",
                          PyUnicode_FromString(net->net_name));
 
-    /* Build lists of driver and receiver external name paths + types */
+    /* Build lists of driver and receiver external name paths + types.
+     * A net of several wires (two that a short joins) is handed over as
+     * one net: the pins of every wire, and every wire's signal -- the wire
+     * that the net is known by first */
     PyObject *drivers = PyList_New(0);
     PyObject *receivers = PyList_New(0);
 
-    for (int i = 0; i < net->n_endpoints; i++) {
-        const endpoint_t *ep = &net->endpoints[i];
+    for (const net_info_t *w = net; w != NULL;
+         w = net_next_wire(net, w)) {
+    for (int i = 0; i < w->n_endpoints; i++) {
+        const endpoint_t *ep = &w->endpoints[i];
+
+        /* (a switch across a short of this net is nothing, and a short's
+         * own pin is no end) */
+        if (ep->across || ep->gone)
+            continue;
 
         PyObject *drv = PyDict_New();
         PyDict_SetItemString(drv, "ename",
@@ -1488,6 +2494,7 @@ static PyObject *build_net_dict(const net_info_t *net)
         PyList_Append(receivers, rcv);
         Py_DECREF(rcv);
     }
+    }
 
     PyDict_SetItemString(d, "drivers", drivers);
     PyDict_SetItemString(d, "receivers", receivers);
@@ -1509,17 +2516,22 @@ static PyObject *build_net_dict(const net_info_t *net)
  * mixed-type and SV2VHDL_KERNEL_EXCLUDE'd nets never reach here). */
 static int stitch_register_net(net_info_t *n)
 {
-    const vhpiCharT *inst_paths[MAX_ENDPOINTS];
-    const vhpiCharT *port_names[MAX_ENDPOINTS];
-    static char pathbuf[MAX_ENDPOINTS][MAX_NAME];
-    static char portbuf[MAX_ENDPOINTS][MAX_NAME];
     const char *net_path = NULL;
-    int nep = 0;
+    int nep = 0, live = 0, ok = 0;
+
+    /* Each end's instance and port, from "<instance>.<port>.driver" */
+    const int cap = n->n_endpoints > 0 ? n->n_endpoints : 1;
+    const vhpiCharT **inst_paths = calloc(cap, sizeof(*inst_paths));
+    const vhpiCharT **port_names = calloc(cap, sizeof(*port_names));
+    int32_t *others = calloc(cap, sizeof(*others));
+    char *names = malloc((size_t)cap * MAX_NAME);
+    if (!inst_paths || !port_names || !others || !names)
+        goto out;
 
     for (int i = 0; i < n->n_endpoints; i++) {
         endpoint_t *ep = &n->endpoints[i];
         if (ep->is_signal) {
-            net_path = ep->driver_ename;
+            net_path = n->long_name ? n->long_name : ep->driver_ename;
             continue;
         }
         /* Receiver-only in-mode ports contribute nothing and their
@@ -1529,30 +2541,214 @@ static int stitch_register_net(net_info_t *n)
         if (strcmp(ep->mode, "in") == 0)
             continue;
         /* driver_ename = "<inst_path>.<port>.driver" */
-        safe_copy(pathbuf[nep], ep->driver_ename, sizeof(pathbuf[nep]));
-        char *suffix = strrchr(pathbuf[nep], '.');
+        char *path = names + (size_t)nep * MAX_NAME;
+        safe_copy(path, ep->driver_ename, MAX_NAME);
+        char *suffix = strrchr(path, '.');
         if (suffix == NULL || strcmp(suffix, ".driver") != 0)
-            return 0;
+            goto out;
         *suffix = '\0';
-        char *pdot = strrchr(pathbuf[nep], '.');
+        char *pdot = strrchr(path, '.');
         if (pdot == NULL)
-            return 0;
-        safe_copy(portbuf[nep], pdot + 1, sizeof(portbuf[nep]));
+            goto out;
         *pdot = '\0';
-        inst_paths[nep] = (const vhpiCharT *)pathbuf[nep];
-        port_names[nep] = (const vhpiCharT *)portbuf[nep];
+        inst_paths[nep] = (const vhpiCharT *)path;
+        port_names[nep] = (const vhpiCharT *)(pdot + 1);
+        /* An end of a switch: the wire that the other end is on.  The ends
+         * that are switches to one and the same other net are a group,
+         * which the kernel makes of these (group_switches).  A short's own
+         * pin is no end: the kernel follows it to the wire's signal, and
+         * has the ports on the way for the wire's (NVC_STITCH_FOLLOW) */
+        others[nep] = ep->gone ? -2
+            : ep->other_wire ? ep->other_wire->id : -1;
+        live += !ep->gone;
         nep++;
     }
 
-    if (nep == 0) {
+    if (live == 0 && !n->shorted) {
         /* Every capable endpoint was a receiver (mode in): the signal's
            native drivers already feed them through the port maps —
            nothing to solve, trivially handled */
-        return net_path != NULL;
+        ok = net_path != NULL;
+        goto out;
+    }
+    /* (a wire of a net of several is registered whatever is on it: the
+       shorts join it to the others) */
+
+    /* (an nvc before the groups takes a net of up to 64 ends) */
+    typedef int (*net2_fn_t)(int, const vhpiCharT **, const vhpiCharT **,
+                             const int32_t *, const vhpiCharT *, int32_t);
+    static net2_fn_t net2_fn = NULL;
+    static int looked2 = 0;
+    if (!looked2) {
+        looked2 = 1;
+        net2_fn = (net2_fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_stitch_net2");
+    }
+    ok = net2_fn
+        ? net2_fn(nep, inst_paths, port_names, others,
+                  (const vhpiCharT *)net_path, n->id)
+        : nvc_vhpi_stitch_net(nep, inst_paths, port_names,
+                              (const vhpiCharT *)net_path);
+    if (!ok)
+        goto out;
+
+    /* The kernel knows the net by its signal.  From inside a module the
+     * net is the module's port: its strength is asked for (%v) by that
+     * name, so the kernel is told the names the net is reached through
+     * (an nvc without the extension answers such a query by the value) */
+    typedef int (*alias_fn_t)(const vhpiCharT *, const vhpiCharT *);
+    static alias_fn_t alias_fn = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        alias_fn = (alias_fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_stitch_net_alias");
+    }
+    for (int i = 0; alias_fn && net_path && i < n->n_aliases; i++)
+        (void)alias_fn((const vhpiCharT *)net_path,
+                       (const vhpiCharT *)n->aliases[i]);
+
+ out:
+    free(inst_paths);
+    free(port_names);
+    free(others);
+    free(names);
+    return ok;
+}
+
+/*
+ * A net as the generator has it, to the kernel's solver: each of its wires
+ * -- one, or those that shorts join -- and the shorts between them.  A
+ * short is told as what it is, so that it can be taken out and put in
+ * again while the simulation runs (nvc_vhpi_stitch_short;
+ * sv_strength_pkg.sv_net_short from VHDL).
+ */
+/*
+ * The switches of the library are told to the kernel's net solver, which
+ * passes values through them itself: what is on one side of a switch is on
+ * the other in the same cycle, through any number of switches, as IEEE
+ * 1800 has it (28.8: no delay).  Left to its process a switch takes a
+ * delta cycle, and the nets behind it are meanwhile at values that they
+ * do not keep.
+ *
+ * Each switch whose two ends were paired (group_switches), when the nets
+ * are registered.  A switch that the kernel does not take -- an end of it
+ * is on a net that the kernel does not have, or it is none of the kinds of
+ * the library -- stays its process's.  (An sv_alias is no switch: a short,
+ * which is the kernel's already.)  SV2VHDL_PROC_SWITCHES in the
+ * environment leaves all of them to their processes.
+ *
+ * 1 if the kernel has every switch, 0 if any is left to its process.
+ */
+static int stitch_register_switches(void)
+{
+    static const struct { const char *name; int kind; } kinds[] = {
+        { "sv_tran", 1 }, { "sv_rtran", 2 }, { "sv_tranif0", 3 },
+        { "sv_tranif1", 4 }, { "sv_rtranif0", 5 }, { "sv_rtranif1", 6 },
+    };
+
+    typedef int (*switch_fn_t)(const vhpiCharT *, int32_t);
+    switch_fn_t fn = (switch_fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_stitch_switch");
+    if (fn == NULL || getenv("SV2VHDL_PROC_SWITCHES") != NULL)
+        return 0;   /* (an nvc before this, or asked not to) */
+
+    int took = 0, left = 0;
+    for (net_info_t *n = g_nets; n; n = n->next) {
+        for (int i = 0; i < n->n_endpoints; i++) {
+            const endpoint_t *ep = &n->endpoints[i];
+            if (ep->is_signal || !ep->pair_first || ep->gone)
+                continue;
+
+            int kind = 0;
+            for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+                if (strcmp(ep->kind, kinds[k].name) == 0)
+                    kind = kinds[k].kind;
+            }
+            if (kind == 0)
+                continue;
+
+            /* driver_ename = "<inst_path>.<port>.driver" */
+            char path[MAX_NAME];
+            safe_copy(path, ep->driver_ename, MAX_NAME);
+            char *suffix = strrchr(path, '.');
+            if (suffix == NULL || strcmp(suffix, ".driver") != 0)
+                continue;
+            *suffix = '\0';
+            char *pdot = strrchr(path, '.');
+            if (pdot == NULL)
+                continue;
+            *pdot = '\0';
+
+            if (fn((const vhpiCharT *)path, kind))
+                took++;
+            else
+                left++;
+        }
     }
 
-    return nvc_vhpi_stitch_net(nep, inst_paths, port_names,
-                               (const vhpiCharT *)net_path);
+    if (took + left > 0)
+        resolver_printf("resolver: kernel solver passes values through %d "
+                        "switch(es), %d left to their processes", took, left);
+    return left == 0;
+}
+
+static int stitch_register_class(net_info_t *n)
+{
+    n->offered = 1;
+
+    if (n->shorted != n) {
+        /* (a net of one wire) */
+        if (!stitch_register_net(n))
+            return 0;
+        n->needs_resolution = 0;
+        return 1;
+    }
+
+    /* A wire that the kernel does not take (a signal that it has no
+     * values of) is said, whichever of the net's wires it is: the shorts
+     * to it join nothing */
+    int taken = 0, not_taken = 0;
+    for (net_info_t *w = n; w; w = w->next_wire) {
+        if (stitch_register_net(w)) {
+            w->needs_resolution = 0;
+            taken++;
+        }
+        else {
+            not_taken++;
+            if (w == n)
+                resolver_warning("the kernel's net solver does not take %s: "
+                                 "the shorts onto it join nothing",
+                                 w->net_name);
+            else
+                resolver_warning("the kernel's net solver does not take %s, a "
+                                 "wire of the net of %s: the shorts onto it "
+                                 "join nothing", w->net_name, n->net_name);
+        }
+    }
+
+    typedef int (*short_fn_t)(const vhpiCharT *, const vhpiCharT *, int);
+    static short_fn_t short_fn = NULL;
+    static int looked = 0;
+    if (!looked) {
+        looked = 1;
+        short_fn = (short_fn_t)dlsym(RTLD_DEFAULT, "nvc_vhpi_stitch_short");
+    }
+
+    for (int i = n->first_short; i > 0; i = g_shorts[i - 1].next) {
+        const short_t *sh = &g_shorts[i - 1];
+        if (sh->a->needs_resolution || sh->b->needs_resolution)
+            continue;   /* (said above) */
+
+        const char *pa = sh->a->long_name ? sh->a->long_name : sh->a->net_name;
+        const char *pb = sh->b->long_name ? sh->b->long_name : sh->b->net_name;
+        if (!short_fn || short_fn((const vhpiCharT *)pa,
+                                  (const vhpiCharT *)pb, 1) != 1) {
+            not_taken++;
+            resolver_warning("the kernel's net solver does not join %s and "
+                             "%s: the short %s joins nothing",
+                             sh->a->net_name, sh->b->net_name, sh->inst);
+        }
+    }
+
+    return not_taken == 0 ? 1 : taken == 0 ? 0 : -1;
 }
 
 static PyObject *call_python_resolver(void)
@@ -1571,6 +2767,9 @@ static PyObject *call_python_resolver(void)
 
     for (net_info_t *n = g_nets; n; n = n->next) {
         if (!n->needs_resolution) continue;
+        /* (a wire of a net of several goes with the wire that the net is
+         * known by: one net, handed over once) */
+        if (n->shorted && n->shorted != n) continue;
         PyObject *nd = build_net_dict(n);
         if (nd) {
             PyList_Append(net_list, nd);
@@ -1635,18 +2834,46 @@ static void print_report(void)
     resolver_printf("");
 
     for (net_info_t *n = g_nets; n; n = n->next) {
+        /* (a wire of a net of several: with the wire that the net is
+         * known by) */
+        if (n->shorted && n->shorted != n) continue;
         total_nets++;
         if (!n->needs_resolution) continue;
         nets_needing++;
 
+        int n_ends = 0;
+        for (const net_info_t *w = n; w; w = net_next_wire(n, w))
+            n_ends += net_live_ends(w);
         resolver_printf("--- Net: %s  (%d endpoints) ---",
-                     n->net_name, n->n_endpoints);
-        for (int i = 0; i < n->n_endpoints; i++) {
-            resolver_printf("  [%d] driver:   %s  type: %s",
-                         i, n->endpoints[i].driver_ename,
-                         n->endpoints[i].type_name);
-            resolver_printf("      receiver: %s",
-                         n->endpoints[i].receiver_ename);
+                     n->net_name, n_ends);
+        for (const net_info_t *w = net_next_wire(n, n); w;
+             w = net_next_wire(n, w))
+            resolver_printf("  and: %s  (one net with it, by a short)",
+                            w->net_name);
+
+        int k = 0;
+        for (const net_info_t *w = n; w; w = net_next_wire(n, w)) {
+            if (w->long_name)
+                resolver_printf("  short for a name of %zu characters, which "
+                                "ends ...%s", strlen(w->long_name),
+                                w->long_name + strlen(w->long_name) - 48);
+            for (int i = 0; i < w->n_aliases; i++)
+                resolver_printf("  through: %s", w->aliases[i]);
+            if (w->ends_at_port)
+                resolver_printf("  ends at a port of its module: what the "
+                                "port is mapped to is another net");
+            for (int i = 0; i < w->n_endpoints; i++) {
+                if (w->endpoints[i].gone)
+                    continue;   /* (a short's own pin) */
+                k++;
+                resolver_printf("  [%d] driver:   %s  type: %s%s",
+                             k - 1, w->endpoints[i].driver_ename,
+                             w->endpoints[i].type_name,
+                             w->endpoints[i].across
+                             ? "  (a switch across a short of this net)" : "");
+                resolver_printf("      receiver: %s",
+                             w->endpoints[i].receiver_ename);
+            }
         }
         resolver_printf("");
     }
@@ -1665,12 +2892,17 @@ static void cleanup(void)
     net_info_t *n = g_nets;
     while (n) {
         net_info_t *nn = n->next;
-        free(n);
+        net_free(n);
         n = nn;
     }
     g_nets = NULL;
+    free(g_shorts);
+    g_shorts = NULL;
+    g_n_shorts = 0;
     g_total_instances = 0;
     g_spelled = 0;
+    g_cut = 0;
+    g_long_path = 0;
 }
 
 /* ---------- VHPI callbacks ---------- */
@@ -1711,8 +2943,12 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
 
     resolver_printf("");
     resolver_printf("--- Analysis ---");
+    join_shorts();
+    drop_shorted_switches();
+    drop_switches_across_shorts();
     check_spans();
     analyze_nets();
+    group_switches();
 
     /* Report */
     print_report();
@@ -1764,14 +3000,17 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
                 for (net_info_t *n = g_nets; n; n = n->next) {
                     if (strcmp(n->net_name, name) != 0)
                         continue;
-                    if (stitch_register_net(n)) {
-                        n->needs_resolution = 0;
+                    /* (1: all of it; 0: none of it; else a net of
+                     * several wires of which the kernel has some, which
+                     * was said wire by wire) */
+                    const int took = stitch_register_class(n);
+                    if (took == 1)
                         stitched++;
-                    }
                     else {
                         declined++;
-                        resolver_printf("resolver: kernel declined %s "
-                                        "(UNRESOLVED)", n->net_name);
+                        if (took == 0)
+                            resolver_printf("resolver: kernel declined %s "
+                                            "(UNRESOLVED)", n->net_name);
                     }
                     break;
                 }
@@ -1780,6 +3019,23 @@ static void start_of_sim(const vhpiCbDataT *cb_data)
             resolver_printf("resolver: kernel solver took %d net(s), "
                             "%d declined", stitched, declined);
             PyDict_DelItemString(file_dict, "__kernel_nets__");
+
+            /* (the switches between the nets that it took) */
+            ring_report(stitch_register_switches());
+        }
+        else
+            ring_report(0);
+
+        /* A short between wires of logic is the kernel's solver's:
+         * generated VHDL has nothing that makes two signals one wire.  (A
+         * net that is resolved by its type has nothing on its signals: its
+         * generated resolver joins the ends of all its wires.) */
+        for (net_info_t *n = g_nets; n; n = n->next) {
+            if (n->shorted == n && !n->offered && !net_by_type(n))
+                resolver_warning("the wires of net %s, which a short joins, "
+                                 "are one net in the kernel's net solver "
+                                 "only, and it does not have this net: "
+                                 "they are not joined", n->net_name);
         }
     }
 

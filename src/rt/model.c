@@ -316,6 +316,115 @@ static inline void *nexus_effective(rt_nexus_t *n);
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value);
+static bool stitch_unresolved_driving(rt_model_t *m, rt_nexus_t *n,
+                                      const rt_source_t *plug);
+static bool stitch_one_net(const rt_nexus_t *a, const rt_nexus_t *b);
+static bool mx_other_size_value(const rt_nexus_t *to, rt_nexus_t *from,
+                                uint8_t *out);
+static bool stitch_conv_one_net(const rt_nexus_t *n,
+                                const rt_conv_func_t *cf);
+
+// Nets of the solver that have more than one member (#75): only then is a
+// port ever a member of the net of its actual
+static int g_stitch_multi = 0;
+
+// The net solver is writing its views (stitch_update_views): values change
+// a second time in a cycle, so a conversion that has run in it runs again
+static bool g_stitch_settle = false;
+
+// The callbacks of the net solver that are due (wake_stitch), and whether
+// the update phase that is under way is yet to run them (update_phase);
+// the nets that have something to be written (stitch_mark), and whether
+// the solver is at that (stitch_run_slot)
+static deferq_t g_stitchq, g_stitchq_run;
+static bool g_stitch_slot_due = false;
+static bool g_stitch_in_slot = false;
+static int g_stitch_ndirty = 0;
+static void stitch_run_slot(rt_model_t *m);
+
+// ... and whether the kernel is calculating the driving values of the
+// cycle (update_phase).  A net that something changed on is then written
+// where its outermost member comes in the order of that: after what the
+// net is made of, and before what its value goes into
+// (stitch_hook_update_driving)
+static bool g_stitch_kphase = false;
+static void stitch_drain(rt_model_t *m);
+
+// ... and whether the shorts between wires changed since the solver's nets
+// were made of the wires (x_stitch_short, stitch_compose)
+static bool g_stitch_stale = false;
+static void stitch_compose(rt_model_t *m);
+
+// What was asked for where it could not be done (x_stitch_defer): done
+// before the next update phase
+static void (*g_stitch_deferred)(void) = NULL;
+
+// A net was written without end in one cycle, and the run was ended for
+// it (stitch_runaway, model_exit_status)
+static bool g_stitch_ran_away = false;
+
+// The nexuses that were sent for again while they waited for their
+// effective value (defer_driving_update), until each is calculated
+static ihash_t *g_stitch_again = NULL;
+static int g_stitch_nagain = 0;
+
+// The switches that the solver passes values through itself
+// (x_stitch_switch): how many ends of them there are; the lots -- the nets
+// that such switches join -- that have nets on which what is said changed,
+// so that the switches on them are to be looked at (stitch_touch,
+// stitch_relax_lot: the nets of a lot first in, first out), and the lot
+// that is being looked at; the nets of that kind that wait for the lots to
+// be made anew; and whether the lots are to be made anew (stitch_lots)
+struct _rt_stitch_net;
+static int g_stitch_nswitch = 0;
+static struct _rt_stitch_net *g_stitch_rlots = NULL;
+static struct _rt_stitch_net *g_stitch_untied = NULL;
+static struct _rt_stitch_net *g_stitch_relaxing = NULL;
+static uint64_t g_stitch_relax_run = 0;
+static bool g_stitch_lots_stale = false;
+static ihash_t *g_stitch_ends = NULL;   // (x_stitch_switch)
+// The controls of the gated ones: nexus -> an end of the first of the
+// switches that it controls, as its wire was registered (the others:
+// sw_ctl_next)
+static ihash_t *g_stitch_ctls = NULL;
+// The places of nexuses in the kernel's order were made anew (stitch_lots):
+// those that wait in the kernel's heap are put where they are now
+// (update_phase)
+static bool g_stitch_rekey = false;
+// What a member of a net would be if its net were written now, asked
+// without writing it (stitch_live_value): put_driving keeps the value of
+// this nexus instead of putting it
+static rt_nexus_t *g_stitch_probe = NULL;
+static uint8_t g_stitch_probe_val = 0;
+
+// A member that is the control of switches of its own lot was written with
+// another value than the lot was worked out with (a deposit): its switches
+// go by what the kernel writes for the rest of that cycle
+// (stitch_member_update), and the lots are made anew in the next one, where
+// the member is such a control again
+static bool     g_stitch_rearm = false;
+static uint64_t g_stitch_rearm_now = 0;
+static int      g_stitch_rearm_delta = 0;
+static void stitch_lots(rt_model_t *m);
+static void stitch_relax(rt_model_t *m);
+static void stitch_kick(rt_model_t *m);
+static void stitch_rekey(rt_model_t *m);
+// (the stamp of the views of groups that are good now: stitch_group_view)
+static uint64_t g_stitch_views = 0;
+
+// Are the switches to be looked at?  A net was touched; or, where there are
+// such switches, a watch of the solver's is yet to be counted (it may be
+// that of a control: stitch_ctl_cb)
+static inline bool stitch_relax_due(void)
+{
+   return g_stitch_rlots != NULL || g_stitch_untied != NULL
+      || (g_stitch_nswitch > 0 && g_stitchq.count > 0);
+}
+static ihash_t *g_stitch_hooks = NULL;   // member nexus -> stitch_hook_t
+static ihash_t *g_stitch_chooks = NULL;  // control nexus -> stitch_hook_t
+static void stitch_hook_keep(rt_nexus_t *n);
+static void stitch_hook_update_driving(rt_model_t *m, rt_nexus_t *n);
+static bool stitch_edge_cut(const rt_nexus_t *n, const rt_source_t *o);
 static void put_effective_impl(rt_model_t *m, rt_nexus_t *n, const void *value);
 __attribute__((always_inline))
 inline static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n);
@@ -337,6 +446,18 @@ static void calculate_driving_single(rt_model_t *m, rt_nexus_t *n);
 static void calculate_driving_memo1(rt_model_t *m, rt_nexus_t *n);
 static const rt_nexus_vtable_t nexus_single_driver_vtable;
 static const rt_nexus_vtable_t nexus_memo1_vtable;
+
+// A nexus back on the full algorithm for its driving value (a source more,
+// a driver disconnected, a force, a release).  A member of a net of
+// switches (#75) stays on its hook, which wraps that: off it, the member's
+// value was calculated with the view of the rest of its net as the cycle
+// before left it, until the member's next event
+static inline void nexus_reset_vtable(rt_nexus_t *n)
+{
+   n->vtable = &nexus_default_vtable;
+   if (unlikely(g_stitch_hooks != NULL || g_stitch_chooks != NULL))
+      stitch_hook_keep(n);
+}
 
 // #74 fuse: signal B's readers were repointed onto A at initialization.
 // Nothing may ever drive, deposit to, or notify through B's dead nexus —
@@ -515,6 +636,12 @@ static const char *trace_nexus(rt_nexus_t *n)
       tb = tb_new();
 
    tb_rewind(tb);
+
+   // (a nexus of the net solver's own, #75: no declaration, no scope)
+   if (n->signal->where == NULL) {
+      tb_cat(tb, "(net solver)");
+      return tb_get(tb);
+   }
 
    if (is_signal_scope(n->signal->parent))
       tb_printf(tb, "%s.", istr(n->signal->parent->name));
@@ -14143,7 +14270,7 @@ static rt_source_t *add_source(rt_model_t *m, rt_nexus_t *n, source_kind_t kind)
 
    if (n->n_sources > 1) {
       n->flags &= ~NET_F_FAST_DRIVER;
-      n->vtable = &nexus_default_vtable;
+      nexus_reset_vtable(n);
          // #74 E1 un-alias: the nexus may have been driving-plane
          // aliased until this second source appeared; re-seed plane 2
          // from the effective bytes so the raw driving plane is not
@@ -14780,6 +14907,88 @@ static void convert_effective(rt_conv_func_t *cf)
    tlab_trim(thread->tlab, mark);
 }
 
+// Mixed mode: a port with no real driver is not a source of what it is
+// mapped to.  A port has one if a source of it is one in its own right --
+// a driver; an implicit source (the net solver's plug always contributes);
+// a deposit or a forcing value (the accel bridge publishes registered
+// outputs with sched_deposit, which attaches a SOURCE_DEPOSIT to a
+// :=-written rim) -- or if a port that is in turn a source of it has one.
+// A port with no sources at all has one if it was written by deposit (the
+// OUT-port class stamps last_event; inout formals stamp it from effective
+// tracking alone, so those do not count).  An undriven nexus's embedded
+// sources struct is zeroed and tag 0 is SOURCE_DRIVER, hence the
+// n_sources guard: walking it would invent a phantom driver and let a
+// never-driven inout port contribute its stale initial bytes.
+//
+// EVERY port source is looked into, in turn: a port of a module that has a
+// switch's (undriven) pin mapped to it first and a driven port after it is
+// driven.  Only the first one was followed once, and what such a module
+// drove was lost to the signal outside.  A conversion among the sources
+// below is not followed (its inputs live in the conv closure).
+//
+// The walk goes down the tree of the ports that are sources of ports.  A
+// nexus that is on the way down already is not entered again (a circular
+// back-ref from an inout mapping), and past MX_WALK_DEPTH levels the port
+// counts as not driven: no design is that deep.  It is not bounded by how
+// many ports it looks at: a wire of a module may have the pins of a great
+// many switches on it, or as many modules that only read it, and a driven
+// port after them.
+//
+// source_value and calculate_driving_value both ask this and MUST agree:
+// if they did not, nonnull would over-count and the resolution would read
+// an uninitialized vals slot (pr2834340 garbage index).
+#define MX_WALK_DEPTH 256
+
+static bool mx_port_driven_walk(const rt_nexus_t *input,
+                                const rt_nexus_t **path, int depth)
+{
+   if (input->n_sources == 0)
+      return !(input->flags & NET_F_INOUT) && input->last_event < TIME_HIGH;
+
+   for (int k = 0; k < depth; k++) {
+      if (path[k] == input)
+         return false;
+   }
+
+   for (const rt_source_t *s = &(input->sources); s; s = s->chain_input) {
+      if (s->tag == SOURCE_DRIVER || s->tag == SOURCE_IMPLICIT
+          || s->tag == SOURCE_DEPOSIT || s->tag == SOURCE_FORCING)
+         return true;
+   }
+
+   if (depth == MX_WALK_DEPTH)
+      return false;
+
+   path[depth] = input;
+
+   for (const rt_source_t *s = &(input->sources); s; s = s->chain_input) {
+      if (s->tag == SOURCE_PORT && s->u.port.input != NULL
+          && mx_port_driven_walk(s->u.port.input, path, depth + 1))
+         return true;
+   }
+
+   return false;
+}
+
+static bool mx_port_driven(const rt_nexus_t *nexus, const rt_nexus_t *input)
+{
+   if (input == NULL)
+      return false;
+
+   // A port that is a member of the net of switches that its actual is a
+   // member of: the net solver counts what drives the port, and gives
+   // each of the two the value of the rest of the net.  The port's value
+   // has that in it, so it is no source of the actual: the actual would
+   // be given what it says itself
+   if (unlikely(g_stitch_multi > 0) && stitch_one_net(nexus, input))
+      return false;
+
+   const rt_nexus_t *path[MX_WALK_DEPTH + 1];
+   path[0] = nexus;
+
+   return mx_port_driven_walk(input, path, 1);
+}
+
 static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
 {
    switch (src->tag) {
@@ -14792,69 +15001,9 @@ static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
    case SOURCE_PORT:
       if (unlikely(standard() == STD_MX)
           && likely(src->u.port.conv_func == NULL)) {
-         // Mixed mode: a port with no real driver is not a source.
-         // Walk SOURCE_PORT chain transitively until we find a
-         // SOURCE_DRIVER (real driver) or detect a cycle (circular
-         // back-ref from inout bidirectional mapping).  Conversion
-         // sources are computed values, not wire joins — their inputs
-         // live in the conv closure, so the driver walk would always
-         // prune them (u.port.input is not the conversion input)
-         rt_nexus_t *input = src->u.port.input;
-         rt_nexus_t *seen[8];   // small bounded cycle-guard
-         int n_seen = 0;
-         seen[n_seen++] = nexus;
-         bool has_driver = false;
-         while (input != NULL && n_seen < 8) {
-            bool already = false;
-            for (int k = 0; k < n_seen; k++)
-               if (seen[k] == input) { already = true; break; }
-            if (already)
-               break;   // cycle (e.g. inout back-ref); abandon this port
-            seen[n_seen++] = input;
-            rt_nexus_t *next = NULL;
-            // n_sources guard: an undriven nexus's embedded sources
-            // struct is zeroed, and tag 0 is SOURCE_DRIVER — walking
-            // it invents a phantom driver and lets a never-driven
-            // inout port contribute its stale initial bytes.  A
-            // deposit-driven nexus (:= comb fusion) has no sources
-            // either but stamps last_event — its value is real.
-            if (input->n_sources > 0) {
-               for (rt_source_t *s = &(input->sources); s;
-                    s = s->chain_input) {
-                  // SOURCE_IMPLICIT counts as a driver — the solver
-                  // plug always contributes.  MUST match the twin walk
-                  // in calculate_driving_value: if the walks disagree,
-                  // nonnull over-counts and the resolution reads an
-                  // uninitialized vals slot (pr2834340 garbage index)
-                  // A deposit/force pseudo-source is a real value too:
-                  // the accel bridge publishes registered outputs with
-                  // sched_deposit (NBA region), which attaches a
-                  // SOURCE_DEPOSIT to a :=-written rim — n_sources then
-                  // leaves the last_event class below, the walk found
-                  // no driver, and the port's readers fell back to
-                  // their INITIAL value (translated Vortex alu_top:
-                  // every br_* output read 'L' from its first push).
-                  if (s->tag == SOURCE_DRIVER
-                      || s->tag == SOURCE_IMPLICIT
-                      || s->tag == SOURCE_DEPOSIT
-                      || s->tag == SOURCE_FORCING) {
-                     has_driver = true;
-                     break;
-                  }
-                  else if (s->tag == SOURCE_PORT && next == NULL)
-                     next = s->u.port.input;
-               }
-            }
-            else if (!(input->flags & NET_F_INOUT)
-                     && input->last_event < TIME_HIGH)
-               has_driver = true;   // deposit-written OUT-port class;
-                                    // inout formals stamp last_event
-                                    // from effective tracking alone
-            if (has_driver)
-               break;
-            input = next;
-         }
-         if (!has_driver)
+         // Mixed mode: a port with no real driver is not a source
+         // (mx_port_driven)
+         if (!mx_port_driven(nexus, src->u.port.input))
             return NULL;
       }
       if (likely(src->u.port.conv_func == NULL)) {
@@ -14870,6 +15019,11 @@ static void *source_value(rt_nexus_t *nexus, rt_source_t *src)
             return nexus_effective(src->u.port.input);
       }
       else {
+         // (a port that is a member of its actual's net, behind a
+         // conversion: as in mx_port_driven)
+         if (unlikely(g_stitch_multi > 0) && standard() == STD_MX
+             && stitch_conv_one_net(nexus, src->u.port.conv_func))
+            return NULL;
          convert_driving(src->u.port.conv_func);
          return value_ptr(nexus, &src->u.port.conv_result);
       }
@@ -14931,8 +15085,12 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
    if ((n->flags & NET_F_R_IDENT) && nonnull == 1) {
       // Resolution function behaves like identity for a single driver
       put_driving(m, n, source_value(n, s0));
-      // Rewrite: identity with single driver is just a direct deposit
-      if (s0->tag == SOURCE_DRIVER)
+      // Rewrite: identity with single driver is just a direct deposit.
+      // Only where the driver is the nexus's one source: the fast path
+      // reads the first source, and one live source of several (a port
+      // with no real driver before it, a disconnected driver) is not
+      // that, nor the only one for good
+      if (s0->tag == SOURCE_DRIVER && n->n_sources == 1)
          n->vtable = &nexus_single_driver_vtable;
    }
    else if ((r->flags & R_MEMO) && nonnull == 1) {
@@ -14953,8 +15111,9 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
 
       put_driving(m, n, resolved);
       tlab_trim(thread->tlab, mark);
-      // Rewrite: single driver with memo table, skip source walk next time
-      if (s0->tag == SOURCE_DRIVER)
+      // Rewrite: single driver with memo table, skip source walk next
+      // time (the driver the one source, as above)
+      if (s0->tag == SOURCE_DRIVER && n->n_sources == 1)
          n->vtable = &nexus_memo1_vtable;
    }
    else if ((r->flags & R_MEMO) && nonnull == 2) {
@@ -15019,7 +15178,9 @@ static void call_resolution(rt_model_t *m, rt_nexus_t *n, res_memo_t *r,
 
       for (int j = 0; j < n->width; j++) {
 #define CALL_RESOLUTION_FN(type) do {                                   \
-            type vals[nonnull];                                         \
+            /* (none, for a bus with every driver off: an array of */  \
+            /* no elements is not one that C has)                  */  \
+            type vals[nonnull > 0 ? nonnull : 1];                       \
             unsigned o = 0;                                             \
             for (rt_source_t *s = s0; s; s = s->chain_input) {          \
                const void *data = source_value(n, s);                   \
@@ -15084,7 +15245,7 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
    res_memo_t *r = n->signal->resolution;
 
    int nonnull = 0;
-   rt_source_t *s0 = NULL;
+   rt_source_t *s0 = NULL, *plug = NULL;
    for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
       if (s->disconnected)
          continue;
@@ -15113,6 +15274,10 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
             if (sv != NULL) {
                nonnull++;
                if (s0 == NULL) s0 = s;
+               // The net solver's plug (its signal has no declaration)
+               // on a signal without a resolution function: see below
+               if (r == NULL && s->u.port.input->signal->where == NULL)
+                  plug = s;
             }
             continue;
          }
@@ -15126,61 +15291,20 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
                         && s->u.port.conv_func == NULL)) {
          if (s->u.port.input->size != n->size)
             continue;   // cross-width raw edge — garbage if read
-         // Mixed mode: skip port with no real driver.
-         // Walk SOURCE_PORT chain transitively: a nested port-binding
-         // (inner OUT → outer OUT → tb signal) has no SOURCE_DRIVER on
-         // the immediate input, only further along the chain.  Cycle
-         // guard handles the inout back-ref case.  Conversion sources
-         // are computed values (inputs live in the conv closure, not
-         // u.port.input) — the walk would always prune them.
-         rt_nexus_t *input = s->u.port.input;
-         rt_nexus_t *seen[8];
-         int n_seen = 0;
-         seen[n_seen++] = n;
-         bool has_driver = false;
-         while (input != NULL && n_seen < 8) {
-            bool already = false;
-            for (int k = 0; k < n_seen; k++)
-               if (seen[k] == input) { already = true; break; }
-            if (already)
-               break;
-            seen[n_seen++] = input;
-            rt_nexus_t *next = NULL;
-            // Same n_sources guard as source_value: tag 0 in a zeroed
-            // sources struct is SOURCE_DRIVER (phantom driver);
-            // deposit-driven (:=) nexuses stamp last_event and count
-            // as driven
-            if (input->n_sources > 0) {
-               for (rt_source_t *si = &(input->sources);
-                    si; si = si->chain_input) {
-                  // twin of the source_value walk: a deposit/force
-                  // pseudo-source (accel NBA publication of a := rim)
-                  // is a real value source
-                  if (si->tag == SOURCE_DRIVER
-                      || si->tag == SOURCE_IMPLICIT
-                      || si->tag == SOURCE_DEPOSIT
-                      || si->tag == SOURCE_FORCING) {
-                     has_driver = true;
-                     break;
-                  }
-                  else if (si->tag == SOURCE_PORT && next == NULL)
-                     next = si->u.port.input;
-               }
-            }
-            else if (!(input->flags & NET_F_INOUT)
-                     && input->last_event < TIME_HIGH)
-               has_driver = true;   // deposit-written OUT-port class;
-                                    // inout formals stamp last_event
-                                    // from effective tracking alone
-            if (has_driver)
-               break;
-            input = next;
-         }
-         if (!has_driver)
+         // Mixed mode: skip port with no real driver (mx_port_driven,
+         // as source_value asks it: a nested port-binding, inner OUT ->
+         // outer OUT -> tb signal, has no SOURCE_DRIVER on the immediate
+         // input, only further along).  Conversion sources are computed
+         // values and are never skipped.
+         if (!mx_port_driven(n, s->u.port.input))
             continue;
          if (s0 == NULL)
             s0 = s;
       }
+      else if (unlikely(g_stitch_multi > 0) && s->tag == SOURCE_PORT
+               && standard() == STD_MX
+               && stitch_conv_one_net(n, s->u.port.conv_func))
+         continue;   // As source_value has it
       else if (s0 == NULL)
          s0 = s;
       nonnull++;
@@ -15199,6 +15323,15 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
          call_resolution(m, n, r, nonnull, s0);
    }
    else if (r == NULL) {
+      // With no resolution function the value is that of one source, the
+      // first live one: what the switches on the signal bring (the net
+      // solver's plug) is not in it.  That is as it has to be while the
+      // rest of the net brings nothing; when it drives the signal, the
+      // solver gives the value of both together (#75)
+      if (unlikely(plug != NULL) && nonnull > 1
+          && stitch_unresolved_driving(m, n, plug))
+         return;
+
       switch (s0->tag) {
       case SOURCE_DRIVER:
          // If S has one source that is a driver and S is not a resolved
@@ -15206,8 +15339,9 @@ static void calculate_driving_value(rt_model_t *m, rt_nexus_t *n)
          // that driver.
          assert(!s0->disconnected);
          put_driving(m, n, value_ptr(n, &(s0->u.driver.waveforms.value)));
-         // Rewrite vtable: next call skips source walk entirely
-         if (nonnull == 1)
+         // Rewrite vtable: next call skips source walk entirely (the
+         // driver the one source, as in call_resolution)
+         if (nonnull == 1 && n->n_sources == 1)
             n->vtable = &nexus_single_driver_vtable;
          break;
 
@@ -15262,8 +15396,35 @@ static void calculate_effective_value(rt_model_t *m, rt_nexus_t *n)
    if (n->flags & NET_F_INOUT) {
       for (rt_source_t *s = n->outputs; s; s = s->chain_output) {
          if (s->tag == SOURCE_PORT) {
-            if (likely(s->u.port.conv_func == NULL))
-               put_effective(m, n, nexus_effective(s->u.port.output));
+            if (likely(s->u.port.conv_func == NULL)) {
+               rt_nexus_t *actual = s->u.port.output;
+               if (unlikely(actual->size != n->size)) {
+                  // Mixed mode accepts a std_logic port on a logic3d
+                  // signal (and the other way round): the value is that
+                  // of the actual in the port's kind of logic, not its
+                  // first bytes
+                  const size_t sz = (size_t)n->size * n->width;
+                  uint8_t small[64], *tmp = sz <= sizeof(small)
+                     ? small : xmalloc(sz);
+                  if (mx_other_size_value(n, actual, tmp))
+                     put_effective(m, n, tmp);
+                  else
+                     put_effective(m, n, nexus_effective(actual));
+                  if (tmp != small)
+                     free(tmp);
+               }
+               else
+                  put_effective(m, n, nexus_effective(actual));
+            }
+            else if (unlikely(s->u.port.conv_func->effective.handle
+                              == JIT_HANDLE_INVALID)) {
+               // Mixed mode takes a port of mode inout that is mapped
+               // through a function of the port only: nothing of the
+               // actual comes back through that, and the port has what
+               // drives it (below).  (The solver asks for the effective
+               // value of such a port when a switch is on it)
+               break;
+            }
             else {
                rt_value_t *v = find_conversion_input(s->u.port.conv_func, n);
                assert(v != NULL);
@@ -16956,6 +17117,31 @@ static void wake_watch(rt_model_t *m, rt_wakeable_t *obj)
    procq_do(m, obj, async_watch_callback, w);
 }
 
+// A watch of the net solver (#75, x_stitch_net_register): something that
+// one of its nets is made of has changed.  The solver is called in the
+// update phase of the cycle, when the explicit signals have their values
+// (update_phase), and not among the processes: what it writes then -- the
+// value that a switch passes on, the value of a net on each of its members
+// -- is a change of THIS cycle, which the processes that it wakes see with
+// S'event true.  Called among the processes it wrote a change that they
+// ran on one cycle later, where S'event is false: a clock that had come
+// through a switch, or from a port of a module, had no edges.
+//
+// Woken outside an update phase (a process deposits on a signal of a net),
+// a cycle has to come for it.
+static void wake_stitch(rt_model_t *m, rt_wakeable_t *obj)
+{
+   rt_watch_t *w = container_of(obj, rt_watch_t, wakeable);
+   TRACE("wakeup net solver callback %p", w);
+
+   assert(!w->wakeable.zombie);
+   deferq_do(&g_stitchq, async_watch_callback, w);
+   if (!g_stitch_slot_due)
+      m->next_is_delta = true;
+
+   set_pending(m, obj);
+}
+
 static void wake_transfer(rt_model_t *m, rt_wakeable_t *obj)
 {
    rt_transfer_t *t = container_of(obj, rt_transfer_t, wakeable);
@@ -17002,6 +17188,7 @@ static const wakeable_vtable_t wakeable_proc_vt     = { .wake = wake_proc };
 static const wakeable_vtable_t wakeable_property_vt = { .wake = wake_property };
 static const wakeable_vtable_t wakeable_implicit_vt = { .wake = wake_implicit };
 static const wakeable_vtable_t wakeable_watch_vt    = { .wake = wake_watch };
+static const wakeable_vtable_t wakeable_stitch_vt   = { .wake = wake_stitch };
 static const wakeable_vtable_t wakeable_transfer_vt = { .wake = wake_transfer };
 static const wakeable_vtable_t wakeable_trigger_vt  = { .wake = wake_trigger };
 static const wakeable_vtable_t wakeable_assign_vt   = { .wake = wake_assign };
@@ -17438,6 +17625,60 @@ static void enqueue_effective(rt_model_t *m, rt_nexus_t *n)
    heap_insert(m->effective_heap, MAX_RANK - n->rank, n);
 }
 
+// A port of mode in behind a conversion has the conversion of its actual's
+// EFFECTIVE value: the converter reads the actual as an rvalue.  The kernel
+// calculates that with the driving values of the cycle (update_driving),
+// which is before the actual's effective value is known if that is
+// calculated apart -- an actual that has a port of mode inout as well, or
+// is one.  Such a port had the value before the last one, for good.  So the
+// conversions from a signal to ports of mode in run again when its
+// effective value has changed (update_effective); the driving values that
+// this makes due are worked off after the effective ones (update_phase).
+//
+// Such a conversion is known by what it is to, a port of mode in.  (The
+// conversion itself does not say: it has a driving closure and no
+// effective one, as that of a port of mode out has.)  An element of a
+// record port is a signal of its own, in the scope that the record is: the
+// port is the declaration of that scope
+static bool nexus_is_in_port(const rt_nexus_t *n)
+{
+   tree_t where = n->signal->where;
+   for (rt_scope_t *s = n->signal->parent;
+        where != NULL && tree_kind(where) != T_PORT_DECL
+           && s != NULL && is_signal_scope(s); s = s->parent)
+      where = s->where;
+
+   return where != NULL && tree_kind(where) == T_PORT_DECL
+      && tree_subkind(where) == PORT_IN;
+}
+
+// Did the nexus have an event in this cycle?  Before the first cycle
+// nothing has for the kernel (the count of delta cycles is -1 there, which
+// a nexus does not keep) -- but the solver gives the members of its nets
+// their values then, as the nets are registered, and has what they go into
+// calculated anew (stitch_update_views): a change is taken for one there
+static inline bool nexus_event_now(const rt_model_t *m, const rt_nexus_t *n)
+{
+   if (n->last_event != m->now)
+      return false;
+   else if (likely(m->iteration >= 0))
+      return n->event_delta == m->iteration;
+   else
+      return g_stitch_settle && n->event_delta == (delta_cycle_t)-1;
+}
+
+static void update_in_conversions(rt_model_t *m, rt_nexus_t *n)
+{
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      if (o->tag != SOURCE_PORT || o->u.port.conv_func == NULL
+          || !nexus_is_in_port(o->u.port.output))
+         continue;
+
+      o->u.port.conv_func->when = TIME_HIGH;
+      defer_driving_update(m, o->u.port.output);
+   }
+}
+
 static void update_effective(rt_model_t *m, rt_nexus_t *n)
 {
    n->active_delta = m->iteration;
@@ -17445,12 +17686,17 @@ static void update_effective(rt_model_t *m, rt_nexus_t *n)
 
    calculate_effective_value(m, n);
 
+   if (n->outputs != NULL && nexus_event_now(m, n))
+      update_in_conversions(m, n);
+
    if (n->n_sources > 0) {
       for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
          if (s->tag != SOURCE_PORT)
             continue;
          else if (s->u.port.conv_func != NULL) {
             rt_conv_func_t *cf = s->u.port.conv_func;
+            if (unlikely(g_stitch_settle))
+               cf->when = TIME_HIGH;
             for (int i = 0; i < cf->ninputs; i++) {
                if (cf->inputs[i].nexus->flags & NET_F_INOUT)
                   enqueue_effective(m, cf->inputs[i].nexus);
@@ -17464,6 +17710,15 @@ static void update_effective(rt_model_t *m, rt_nexus_t *n)
 
 static void put_driving(rt_model_t *m, rt_nexus_t *n, const void *value)
 {
+   // (the net solver asks what a member of a net would be -- the control of
+   // a switch, one scalar of one byte -- and nothing is to be put:
+   // stitch_live_value)
+   if (unlikely(g_stitch_probe == n)) {
+      g_stitch_probe_val = *(const uint8_t *)value;
+      g_stitch_probe = NULL;
+      return;
+   }
+
    // #74 E1: for the aliased class (driving == effective by LRM
    // 14.7.7.3) skip the plane-2 memcpy AND the effective-heap round
    // trip, feeding put_effective directly — the same path 99.99% of
@@ -17538,8 +17793,31 @@ static const rt_nexus_vtable_t nexus_memo1_vtable = {
 
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n)
 {
-   if (n->flags & NET_F_PENDING)
-      return;
+   if (n->flags & NET_F_PENDING) {
+      // Waiting already: for its driving value, or -- with that calculated
+      // -- for its effective value (the two heaps have one flag).  While
+      // the solver has the kernel calculate again what was calculated in
+      // this cycle (g_stitch_settle: a net was written a second time, or a
+      // net of several wires gave a lower one its value late), the driving
+      // value of one that waits for its effective value is of before: it
+      // is sent for again.  Which of the two a nexus waits for is not
+      // known here.  Only one of the kinds that the effective heap has can
+      // wait there (put_driving, enqueue_effective), and each is sent for
+      // once until it is calculated: sent for whenever something asks, the
+      // nexuses above a net would be calculated as often as there are ways
+      // to them, a factor with every level of functions in port maps
+      if (likely(!g_stitch_settle)
+          || !(n->flags & (NET_F_EFFECTIVE | NET_F_INOUT)))
+         return;
+
+      if (g_stitch_again == NULL)
+         g_stitch_again = ihash_new(64);
+      else if (ihash_get(g_stitch_again, (uintptr_t)n) != NULL)
+         return;
+
+      ihash_put(g_stitch_again, (uintptr_t)n, (void *)1);
+      g_stitch_nagain++;
+   }
 
    TRACE("defer %s driving value update", trace_nexus(n));
    heap_insert(m->driving_heap, n->rank, n);
@@ -17552,12 +17830,19 @@ static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
       n->active_delta = m->iteration;
       n->flags &= ~NET_F_PENDING;
 
+      // (calculated: it may be sent for again -- defer_driving_update)
+      if (unlikely(g_stitch_nagain > 0)
+          && ihash_get(g_stitch_again, (uintptr_t)n) != NULL) {
+         ihash_put(g_stitch_again, (uintptr_t)n, NULL);
+         g_stitch_nagain--;
+      }
+
       n->vtable->update_driving(m, n);
 
       // Update outputs if the effective value must be calculated
       // separately or there was an event on this signal
       const bool update_outputs = !!(n->flags & NET_F_EFFECTIVE)
-         || (n->event_delta == m->iteration && n->last_event == m->now);
+         || nexus_event_now(m, n);
 
       if (unlikely(g_lv_evnxn != 0))
          for (int _k = 0; _k < g_lv_evnxn; _k++) {
@@ -17574,8 +17859,20 @@ static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
          for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
             switch (o->tag) {
             case SOURCE_PORT:
-               if (o->u.port.conv_func != NULL)
+               // (not from a member of a net of switches to another
+               // member of it, while the solver writes the net)
+               if (unlikely(n->vtable->update_driving
+                            == stitch_hook_update_driving)
+                   && stitch_edge_cut(n, o))
+                  break;
+               if (o->u.port.conv_func != NULL) {
+                  // (the function is called anew for this cycle: its
+                  // result may have been asked for before this input had
+                  // its value -- by the watch on a member of a net that
+                  // is forced, or by the solver calculating again)
+                  o->u.port.conv_func->when = TIME_HIGH;
                   defer_driving_update(m, o->u.port.output);
+               }
                else
                   update_driving(m, o->u.port.output, false);
                break;
@@ -17635,7 +17932,7 @@ static void update_driver(rt_model_t *m, rt_nexus_t *n, rt_source_t *source)
       *w_now = *w_next;
       free_waveform(m, w_next);
       source->disconnected = 1;
-      n->vtable = &nexus_default_vtable;
+      nexus_reset_vtable(n);
       update_driving(m, n, false);
    }
 }
@@ -18564,22 +18861,96 @@ static void aj_sweep_run(rt_model_t *m, deferq_t *dq)
 __attribute__((always_inline))
 inline static void update_phase(rt_model_t *m)
 {
+   // (a wire that was asked for before the first cycle, or inside an update
+   // phase: made here, before the drivers have their values of this cycle,
+   // as one that a process asks for is)
+   if (unlikely(g_stitch_deferred != NULL)) {
+      void (*fn)(void) = g_stitch_deferred;
+      g_stitch_deferred = NULL;
+      (*fn)();
+   }
+
+   g_stitch_slot_due = true;
+
    { extern int g_aj_phase; g_aj_phase = 1; }
    if (m->driverq.count > 0) {
       swap_deferq(&m->next_driverq, &m->driverq);
       deferq_run(m, &m->next_driverq);
    }
 
-   { extern int g_aj_phase; g_aj_phase = 2; }
-   while (heap_size(m->driving_heap) > 0) {
-      rt_nexus_t *n = heap_extract_min(m->driving_heap);
-      update_driving(m, n, true);
-   }
+   // The nets of switches (#75).  What the switches passed on since the
+   // last cycle is counted first (stitch_drain), and each net that
+   // something changed on is written where the kernel comes to its
+   // outermost member in the order of the driving values
+   // (stitch_hook_update_driving): what the net is made of has its value
+   // of this cycle by then, and what the net's value goes into -- the
+   // signal that a port at which a net ends is mapped to -- is calculated
+   // after it, once.  What the solver writes are values of this cycle
+   // (wake_stitch), before the implicit signals and the sensitivity filter
+   // see them
+   //
+   // An effective value may make driving values due again: those of the
+   // ports of mode in that have it through a conversion
+   // (update_in_conversions)
+   //
+   // The switches of the library pass values in the same cycle: the solver
+   // works out what each makes of what its other end hears
+   // (stitch_relax_lot), for all the nets that such switches join -- a lot
+   // -- where the kernel comes to the lot, before any of them is written
 
-   { extern int g_aj_phase; g_aj_phase = 3; }
-   while (heap_size(m->effective_heap) > 0) {
-      rt_nexus_t *n = heap_extract_min(m->effective_heap);
-      update_effective(m, n);
+   do {
+      { extern int g_aj_phase; g_aj_phase = 2; }
+      g_stitch_kphase = true;
+      // (the nets as the shorts have them now; the lots that the solver's
+      // switches make of them; and the kernel is sent to each lot that has
+      // switches to be looked at since before this cycle)
+      if (unlikely(g_stitch_rearm)
+          && (g_stitch_rearm_now != m->now
+              || g_stitch_rearm_delta != m->iteration)) {
+         g_stitch_rearm = false;
+         g_stitch_lots_stale = true;
+      }
+      if (unlikely(g_stitch_stale))
+         stitch_compose(m);
+      if (unlikely(g_stitch_lots_stale || g_stitch_untied != NULL))
+         stitch_lots(m);
+      if (unlikely(g_stitch_rlots != NULL))
+         stitch_kick(m);
+      for (;;) {
+         if (unlikely(g_stitchq.count > 0))
+            stitch_drain(m);
+         // (the places in the kernel's order were made anew -- stitch_lots
+         // -- while nexuses waited here: each waits where it is now)
+         if (unlikely(g_stitch_rekey))
+            stitch_rekey(m);
+         if (heap_size(m->driving_heap) == 0)
+            break;
+         rt_nexus_t *n = heap_extract_min(m->driving_heap);
+         update_driving(m, n, true);
+      }
+      g_stitch_kphase = false;
+
+      { extern int g_aj_phase; g_aj_phase = 3; }
+      while (heap_size(m->effective_heap) > 0) {
+         rt_nexus_t *n = heap_extract_min(m->effective_heap);
+         update_effective(m, n);
+      }
+   } while (unlikely(heap_size(m->driving_heap) > 0));
+
+   // What is left of the nets: a net that the kernel did not come to
+   // (its outermost member not on its hook, or waiting for its effective
+   // value), and what the effective values woke.  What wakes the solver
+   // after this has a cycle come for it
+   if (unlikely(g_stitchq.count > 0 || g_stitch_ndirty > 0
+                || g_stitch_rlots != NULL || g_stitch_untied != NULL))
+      stitch_run_slot(m);
+   g_stitch_slot_due = false;
+   g_stitch_settle = false;   // (stitch_flush_ranked may have left it on)
+   if (unlikely(g_stitch_nagain > 0)) {
+      // (none is left in the driving heap: nothing to wait for)
+      ihash_free(g_stitch_again);
+      g_stitch_again = NULL;
+      g_stitch_nagain = 0;
    }
    { extern int g_aj_phase; g_aj_phase = 5; }
 
@@ -19827,7 +20198,7 @@ void force_signal(rt_model_t *m, rt_signal_t *s, const void *values,
       // that ignores SOURCE_FORCING (e.g. nexus_single_driver_vtable when
       // there is a regular driver underneath).  Revert to the full driving-
       // value algorithm so this re-force is observed.
-      n->vtable = &nexus_default_vtable;
+      nexus_reset_vtable(n);
 
       if (!src->pseudoqueued) {
          deltaq_insert_pseudo_source(m, src);
@@ -19870,8 +20241,14 @@ void release_signal(rt_model_t *m, rt_signal_t *s, int offset, size_t count)
          }
       }
 
+      // (a member of a net of the solver's is a net whatever drives it: one
+      // with no driver of its own has its value from the rest of its net)
+      if (!has_driver && g_stitch_hooks != NULL
+          && ihash_get(g_stitch_hooks, (uintptr_t)n) != NULL)
+         has_driver = true;
+
       src->disconnected = 1;
-      n->vtable = &nexus_default_vtable;
+      nexus_reset_vtable(n);
 
       // Deposit-only NET: re-run the fused cone so the wire returns to its
       // computed (driven) value per Verilog net release semantics.
@@ -20272,6 +20649,8 @@ int model_exit_status(rt_model_t *m)
    else if (relaxed_load(&m->interrupted))
       return EXIT_FAILURE;   // Interrupted between processes: no JIT status
    else if (m->stop_delta > 0 && m->iteration == m->stop_delta)
+      return EXIT_FAILURE;
+   else if (g_stitch_ran_away)
       return EXIT_FAILURE;
    else
       return get_vhdl_assert_exit_status();
@@ -21328,9 +21707,23 @@ typedef struct {
 #define STITCH_ST_STRONG 8
 #define STITCH_ST_SUPPLY 16
 
+// (32 bits: with 16, a net on which 65,536 ends or wires said one value at
+// one strength counted them to none)
 typedef struct {
-   uint16_t n_val0, n_val1, n_valother, n_unk;
+   uint32_t n_val0, n_val1, n_valother, n_unk;
 } stitch_scnt_t;
+
+// The switches of the library, by what they do (stitch_pass)
+typedef enum {
+   STITCH_SW_NONE = 0,     // (no switch of the solver's: a pin whose 'driver
+                           // says what it says)
+   STITCH_SW_TRAN,
+   STITCH_SW_RTRAN,
+   STITCH_SW_TRANIF0,
+   STITCH_SW_TRANIF1,
+   STITCH_SW_RTRANIF0,
+   STITCH_SW_RTRANIF1,
+} stitch_sw_t;
 
 typedef struct {
    // Scalar endpoints use [0] only; l3ds RECORD implicits materialize
@@ -21341,6 +21734,17 @@ typedef struct {
    stitch_type_t dtype;        // contributor value encoding
    stitch_type_t otype;        // 'other value encoding
    bool          is_member;    // net-signal endpoint (other == drv)
+   bool          top;          // member: an outermost one, a wire of the net
+                               // (no member of the net is above it)
+   bool          writes;       // member: of a kind of logic that the solver
+                               // has values of (std_ulogic, logic3d)
+   int32_t       group;        // >= 0: the ends of the net with this number
+                               // are switches to one and the same other net
+   int32_t       gnext;        // The next end of the group, in a ring
+   bool          wrote;        // member: its view was written, its value
+                               // is due (stitch_update_views)
+   bool          due;          // member: its own sources changed in this
+                               // cycle (stitch_hook_update_driving)
    stitch_ctr_t  last;         // last classified contribution
    rt_nexus_t   *mnex;         // member: the resolved nexus — the whole
                                // signal's for scalars, the element's
@@ -21353,15 +21757,219 @@ typedef struct {
                                // the member fold to keep exclude-self
                                // views honest
    rt_watch_t   *watch;        // member: the watch on its signal
+   struct _rt_stitch_net *wire;   // The wire that it is an end of
+   bool          across;       // pin: an end of a switch whose other end is on
+                               // the same net (a switch across a short):
+                               // nothing while that is so (stitch_group)
+   bool          mute;         // pin: it says nothing on its net -- an end
+                               // across, of a switch that its process
+                               // passes values through (stitch_group)
+   uint8_t       sw_kind;      // pin: an end of a switch that the solver
+                               // passes values through itself (STITCH_SW_*,
+                               // x_stitch_switch); 0: its process does
+   struct _rt_stitch_net *sw_wire;   // ... the wire that the switch's other
+   int32_t       sw_at;        // end is on, and that end's place among the
+                               // ends of that wire;
+   rt_nexus_t   *sw_ctl;       // the control of a gated switch: the scalar
+                               // that it is (NULL: none)
+   bool          sw_ctl_drv;   // ... whose value of this cycle is its
+                               // driving value: a member of a net of the
+                               // solver's, or any signal that is not a port
+                               // with its value from what it is mapped to
+                               // (stitch_lots, stitch_ctl_value)
+   struct _rt_stitch_net *sw_ctl_net;   // ... the net of the switch's own
+   int32_t       sw_ctl_epi;   // lot that the control is a member of, and
+                               // which member it is (NULL: it is of no net
+                               // of that lot; stitch_lots)
+   void         *sw_ctl_next;  // ... an end of the next switch that has
+                               // this control, as its wire was registered
+                               // (stitch_ctl_touch)
+   bool          ctl_live;     // member: the control of switches of its own
+                               // lot, which go by what the member is to be
+   uint8_t       ctl_val;      // when the lot is written: that value
+                               // (stitch_live_controls)
+   bool          ctl_forced;   // ... it would not settle there, and is taken
+                               // for unknown (stitch_live_force)
+   uint32_t      ctl_epoch;    // ... the stretch of rounds in which it last
+                               // had another value (stitch_rounds)
+   uint8_t       ctl_turned;   // ... it was given another value before the
+                               // rings of its lot are solved, and its
+                               // switches are turned for that: while the
+                               // rings are solved they are as ones that are
+                               // off (1), or say nothing -- the control was
+                               // or is neither 0 nor 1 (2) (stitch_rounds)
+   bool          ring;         // pin: an end of a switch between two nets of
+                               // one ring of its lot (stitch_lot_rings_of)
+   bool          carried;      // (stitch_carry_ends)
+   bool          seen;         // pin: an end of a switch of the solver's whose
+                               // lot has been looked at (stitch_relax_lot):
+                               // what it says is what its switch made of
+                               // something
+   stitch_ctr_t  gview;        // pin, the first end of a group: what the ends
+   uint64_t      gview_at;     // of the group hear, when it was last made
+                               // (stitch_group_view)
+   int32_t       oid;          // pin: an end of a switch -- the number of the
+                               // wire that the switch's other end is on
+                               // (stitch_group); else -1
 } stitch_ep_t;
 
 typedef struct _rt_stitch_net {
    struct _rt_stitch_net *chain;
+   bool           dirty;       // Something changed on it: to be written
    uint64_t       n_events;    // contributor transitions (NVC_STITCH_PROF)
    char          *path;        // member signal's hierarchical path
+   char         **aliases;     // paths of the ports the net is reached through
+   int            n_aliases;
    int            nep;
+   int            root;        // The member that the net is named by, an
+                               // outermost one (-1: a net of pins only)
+   int            ntops;       // The outermost members: the net's wires.
+                               // More than one where a short joins wires
+   struct _rt_stitch_net  *comp;     // A wire: the net that it is part of
+                                     // now -- itself, or one of several
+                                     // wires (stitch_compose)
+   struct _rt_stitch_net **wires;    // A net of several wires: the wires
+   int                     n_wires;
+   int                     at;       // A wire: where its ends are among
+                                     // those of the net that it is part of
+   struct _rt_stitch_net  *cls;      // (stitch_compose: towards the wire
+   struct _rt_stitch_net  *cls_comp; // that stands for those that shorts
+   int                     cls_n;    // join it to, and what is made of
+   int                     cls_nep;  // them;
+   int                     cls_act;  // (stitch_carry_ends)
+   bool                    lost;     // A wire of a net that was taken apart:
+                                     // something that was said on the net
+                                     // is not said on its part of it any
+                                     // more (stitch_carry_ends)
+   bool                    stays;    // a net that is left as it is, and
+   bool                    fresh;    // one that was made)
+   bool                    late;     // A wire that was registered while the
+                                     // simulation runs: to be written the
+                                     // first time
+   struct _rt_stitch_net  *lot;      // A net: its lot -- the nets that
+   struct _rt_stitch_net  *lot_next; // switches of the solver's join, any
+   int                     lot_n;    // number of nets -- by the one of
+                                     // them that stands for it, which has
+                                     // the others in a list, and their
+                                     // number (stitch_lots)
+   int                     tmp_rank; // (stitch_lots: where a net by itself
+                                     // would be)
+   int                     lot_idx;  // (stitch_lots: the number of a lot
+                                     // as the switches alone make it)
+   int                     lot_live; // (of the one that stands for a lot)
+                                     // how many members of its nets are
+                                     // controls of switches of the lot
+   bool                    lot_beh;  // (of that one) a switch of the lot is of
+                                     // the behavioral kind: it may make less
+                                     // of more (stitch_from_nothing)
+   bool                    lot_forced;  // ... and one of them was taken for
+                                     // unknown (stitch_live_force)
+   bool                    renew;    // A net: it was made, or its groups of
+                                     // switches changed (stitch_compose), and
+                                     // its lot has not been looked at since;
+   bool                    lot_renew;   // (of the one that stands for a lot)
+                                     // one of its nets is such a net;
+   bool                    lot_unseen;  // ... and an end of a switch of the lot
+                                     // has not been looked at yet (the start
+                                     // of the simulation: stitch_relax_lot)
+   struct _rt_stitch_net  *ring;     // A net of a lot with controls of its
+   struct _rt_stitch_net  *ring_next;   // own: the RING that it is in -- the
+                                     // nets that switches join round a ring
+                                     // or several, each two of them by more
+                                     // than one way -- by the one of them
+                                     // that stands for it, which has the
+                                     // others in a list (NULL: in no ring;
+                                     // stitch_lot_rings_of)
+   struct _rt_stitch_net  *lot_rings;   // (of the one that stands for a lot)
+   struct _rt_stitch_net  *ring_lnext;  // its rings, by those that stand for
+                                     // them
+   bool                    ring_dirty;  // (of the one that stands for a ring)
+                                     // something that was said on a net of
+                                     // it is said no more, or otherwise,
+                                     // since it was last solved from nothing
+                                     // (stitch_count, stitch_rings_solve);
+   struct _rt_stitch_net  *ring_dnext;  // ... the next ring of its lot of
+                                     // which that is so;
+   struct _rt_stitch_net  *lot_rdhead;  // (of the one that stands for a lot)
+   uint64_t                lot_rdhash;  // the first of them, and a number
+                                     // that is made of all of them (the
+                                     // state of the rounds: stitch_rounds)
+   int                     ring_idx; // (of the one that stands for a ring)
+                                     // which of the rings of its lot it is
+   bool                    ring_beh; // ... a switch of it is of the
+                                     // behavioral kind
+   int                     n_ring;   // A net: how many of the ends on it are
+                                     // of switches of its ring
+   bool                    hop;      // (stitch_rings_solve: among the nets
+                                     // that are set aside)
+   int                     dfs_in;   // (stitch_lot_rings_of)
+   int                     dfs_low;
+   int                     dfs_i;
+   bool                    dfs_bridge;
+   struct _rt_stitch_net  *dfs_up;
+   int                     n_ctlm;   // A net: how many of its members are
+                                     // (stitch_live_controls)
+   bool                    ctl_stale;   // ... and something changed on it
+   struct _rt_stitch_net  *ctl_snext;   // since they were last asked what
+   struct _rt_stitch_net  *lot_chead;   // they are to be: the nets of a lot
+                                     // of which that is so
+                                     // (stitch_live_refresh)
+   struct _rt_stitch_net  *lot_cnets;   // (of the one that stands for a
+   struct _rt_stitch_net  *ctl_cnext;   // lot) its nets that have such
+                                     // members
+   struct _rt_stitch_net  *lot_rhead;   // (of that one) its nets whose
+   struct _rt_stitch_net  *lot_rtail;   // switches are to be looked at,
+   bool                    lot_rq;   // first in first out; and its place
+   struct _rt_stitch_net  *lot_rnext;   // among the lots that have such
+   struct _rt_stitch_net  *lot_rprev;   // nets (stitch_touch)
+   int                     lot_rank; // (of that one) where the lot is in
+                                     // the kernel's order: where the
+                                     // highest of its members is, and
+                                     // after the controls of its switches
+   rt_nexus_t             *lot_fnex; // ... a nexus of one of its nets
+                                     // that has that place
+   int                     lot_edges;   // ... the pairs of its nets that
+   bool                    lot_cyclic;  // switches join, from either side;
+                                     // and whether there is a ring of
+                                     // nets and switches in it
+   rt_nexus_t            **lot_tops; // ... the outermost members of its
+   int                     lot_ntops;   // nets, and how far they have been
+   int                     lot_cur;  // looked at in this cycle
+   uint64_t                lot_cur_now;    // (stitch_lot_awaits)
+   int                     lot_cur_delta;
+   struct _rt_stitch_net  *lot_dhead;   // ... its nets that are to be
+   struct _rt_stitch_net  *lot_dnext;   // written (stitch_mark,
+   bool                    lot_dq;   // stitch_flush_lot)
+   uint64_t                lot_mark; // (stitch_lots)
+   int                     own_rank; // A net: where the highest of its own
+                                     // members is in the kernel's order
+   int                     n_sw;     // A net: the ends on it of switches
+                                     // that the solver passes values
+                                     // through
+   bool                    relax;    // A net: its switches are to be
+   struct _rt_stitch_net  *relax_next;  // looked at (stitch_touch)
+   uint64_t                relax_now;   // ... the cycle in which they
+   int                     relax_delta; // last were, and how often in it
+   int                     relax_count; // (of a lot with controls of its
+   uint64_t                relax_solve; // own: in one look from nothing)
+   bool                    requeue;  // (stitch_compose)
+   bool                    regrouped;
+   int32_t                 id;       // A wire: the number that the ends of
+                                     // switches have of it (-1: none)
+   bool                    osc_warned;  // A wire: a member of it was the
+                                     // control of switches that would not
+                                     // settle, and that was said
+                                     // (stitch_live_force)
+   rt_nexus_t    *fnex;        // The net's place in the order of the kernel's
+                               // driving values: a nexus of the solver's own,
+                               // of the outermost member's rank
+   uint64_t       flush_now;   // The cycle in which the kernel last came
+   int            flush_delta; // to the net (stitch_flush_ranked)
+   uint64_t       count_now;   // The cycle of the last write of the net, and
+   int            count_delta; // how often it was written in it
+   int            count;       // (stitch_runaway)
    stitch_scnt_t  cnt[32];     // per strength level
-   uint16_t       n_supply_pwr;
+   uint32_t       n_supply_pwr;
    stitch_ep_t    ep[];
 } rt_stitch_net_t;
 
@@ -21382,9 +21990,14 @@ typedef struct {
    int                      epi;
 } stitch_hook_t;
 
-static ihash_t *g_stitch_hooks = NULL;   // member nexus -> stitch_hook_t
-
 static rt_stitch_net_t *g_stitch_nets = NULL;
+
+// The wires by the numbers that the ends of switches have of them (id + 1)
+static ihash_t *g_stitch_by_id = NULL;
+
+// The net that is being written where the kernel came to it
+// (stitch_flush_ranked)
+static rt_stitch_net_t *g_stitch_flushing = NULL;
 static int g_stitch_trace = -1;
 
 static inline bool stitch_trace(void)
@@ -21412,7 +22025,9 @@ static stitch_ctr_t stitch_classify_raw(stitch_type_t dtype, const void *raw)
          return c;
       }
    case STITCH_L3D:
-      l3d = *(const uint32_t *)raw & 7;
+      // (the code is in the low byte, of however many the type has: a
+      // subtype of natural has four, a range of the designer's one)
+      l3d = *(const uint8_t *)raw & 7;
       break;
    case STITCH_STD:
       l3d = stitch_l3d_from_std[*(const uint8_t *)raw < 9
@@ -21449,12 +22064,18 @@ static stitch_ctr_t stitch_resolve_counts(const stitch_scnt_t *cnt,
 // twice: once via our 'driver watch and once as a port edge.  Skip the
 // port-edge copy — counting it would fold each endpoint's own drive
 // into every exclude-self view
-static bool stitch_is_echo(const rt_stitch_net_t *net, const rt_source_t *src)
+static bool stitch_is_echo(const rt_stitch_net_t *net, const stitch_ep_t *ep,
+                           const rt_source_t *src)
 {
    if (src->tag != SOURCE_PORT && src->tag != SOURCE_IMPLICIT)
       return false;
-   for (int i = 0; i < net->nep; i++) {
-      const stitch_ep_t *e2 = &(net->ep[i]);
+
+   // (the pins whose ports go into a member are those of its own wire: of
+   // a net of several wires, that wire's ends)
+   const rt_stitch_net_t *wire = ep->wire;
+   const stitch_ep_t *eps = &(net->ep[net == wire ? 0 : wire->at]);
+   for (int i = 0; i < wire->nep; i++) {
+      const stitch_ep_t *e2 = &(eps[i]);
       if (e2->echo != NULL && src->u.port.input == &(e2->echo->nexus))
          return true;
    }
@@ -21465,6 +22086,17 @@ static stitch_ctr_t stitch_classify(const rt_stitch_net_t *net,
                                     const stitch_ep_t *ep)
 {
    if (!ep->is_member) {
+      // An end of a switch that the solver passes values through says what
+      // the solver made of what its other end hears (stitch_relax_net): its
+      // 'driver is nothing to the solver
+      if (ep->sw_kind != STITCH_SW_NONE)
+         return ep->last;
+
+      // An end of a switch across its own net says nothing: what it would
+      // say is what its other end heard of this net a cycle ago
+      if (ep->mute)
+         return (stitch_ctr_t){ 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+
       if (ep->dtype == STITCH_L3DS) {
          // Record fields lower at their own widths: VALUE/STRENGTH are
          // 4-byte naturals, FLAGS a 1-byte enum.  Values are 0..255 so
@@ -21501,7 +22133,12 @@ static stitch_ctr_t stitch_classify(const rt_stitch_net_t *net,
          if (src->tag == SOURCE_IMPLICIT
              && src->u.port.input == &(ep->plug->nexus))
             continue;
-         if (stitch_is_echo(net, src))
+         if (stitch_is_echo(net, ep, src))
+            continue;
+         // (a force or a deposit says nothing on the net: what is forced
+         // onto a member shows on it, and is not what its switches pass
+         // on)
+         if (src->tag == SOURCE_FORCING || src->tag == SOURCE_DEPOSIT)
             continue;
          const void *sv = mn->vtable->read_source(mn, src);
          if (sv == NULL)
@@ -21524,6 +22161,194 @@ static inline bool stitch_active(const stitch_ctr_t *c)
       && c->flags != STITCH_FL_UDR_NOPOWER;
 }
 
+static stitch_ctr_t stitch_resolve(rt_stitch_net_t *net,
+                                   const stitch_ctr_t *excl);
+static void stitch_encode(stitch_type_t t, const stitch_ctr_t *c,
+                          uint8_t *out, size_t *sz);
+
+// The effective value of what a port of scalars of another size is mapped
+// to, in the port's kind of logic (calculate_effective_value).  The two
+// kinds that mixed mode puts on one wire are std_ulogic (scalars of one
+// byte) and logic3d (of four); false for any other pair
+static bool mx_other_size_value(const rt_nexus_t *to, rt_nexus_t *from,
+                                uint8_t *out)
+{
+   stitch_type_t ft, tt;
+   if (from->size == 4 && to->size == 1) {
+      ft = STITCH_L3D;
+      tt = STITCH_STD;
+   }
+   else if (from->size == 1 && to->size == 4) {
+      ft = STITCH_STD;
+      tt = STITCH_L3D;
+   }
+   else
+      return false;
+
+   if (from->width < to->width)
+      return false;
+
+   // One to one, each of the nine values of std_ulogic and of the eight
+   // of logic3d as the other kind has it.  (Not as the solver makes a view
+   // of a net, stitch_encode: that has no weak unknown and no
+   // uninitialised)
+   const uint8_t *src = nexus_effective(from);
+   for (int j = 0; j < to->width; j++) {
+      if (ft == STITCH_L3D) {
+         uint32_t v;
+         memcpy(&v, src + (size_t)j * 4, 4);
+         out[j] = stitch_std_from_l3d[v & 7];
+      }
+      else {
+         const uint8_t v = src[j];
+         const uint32_t l3d = stitch_l3d_from_std[v < 9 ? v : 1];
+         memcpy(out + (size_t)j * 4, &l3d, 4);
+      }
+   }
+
+   (void)tt;
+   return true;
+}
+
+// Is the kernel not to go on from member n of a net along this output of
+// it (update_driving)?  Not to another member of the net while the solver
+// writes the net: nothing of the member's value goes that way (source_value
+// has it so from the other end), and the solver gives that member its value
+// itself.  Where the kernel has come to the member because a source of it
+// has a transaction, it does go on: the wire outside a port is active when
+// the port is, and the net is written where the kernel comes to its
+// outermost member that way
+static bool stitch_edge_cut(const rt_nexus_t *n, const rt_source_t *o)
+{
+   if (g_stitch_flushing == NULL || g_stitch_multi == 0)
+      return false;
+
+   const stitch_hook_t *h = ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h == NULL || h->net != g_stitch_flushing)
+      return false;
+   else if (o->u.port.conv_func != NULL)
+      return stitch_conv_one_net(o->u.port.output, o->u.port.conv_func);
+   else
+      return stitch_one_net(o->u.port.output, n);
+}
+
+// Are two nexuses members of one net?  (mx_port_driven: a port and what
+// it is mapped to.)
+static bool stitch_one_net(const rt_nexus_t *a, const rt_nexus_t *b)
+{
+   if (g_stitch_hooks == NULL)
+      return false;
+
+   const stitch_hook_t *ha = ihash_get(g_stitch_hooks, (uintptr_t)a);
+   if (ha == NULL)
+      return false;
+
+   const stitch_hook_t *hb = ihash_get(g_stitch_hooks, (uintptr_t)b);
+   return hb != NULL && hb->net == ha->net;
+}
+
+// The same for a nexus and what a conversion to it is of
+static bool stitch_conv_one_net(const rt_nexus_t *n, const rt_conv_func_t *cf)
+{
+   if (cf == NULL || cf->ninputs == 0)
+      return false;
+
+   for (unsigned i = 0; i < cf->ninputs; i++) {
+      if (cf->inputs[i].nexus == NULL
+          || !stitch_one_net(n, cf->inputs[i].nexus))
+         return false;
+   }
+
+   return true;
+}
+
+// What an end of a group hears of its net: everything but what the ends
+// of its group say.  Those are switches between this net and one and the
+// same other net: what any of them brings came from that net, and what
+// the end passes on goes there.  Left in, it would go round between the
+// two nets and stay after its driver let go (two switches in parallel, the
+// two halves of a transmission gate).
+static stitch_ctr_t stitch_resolve_group(const rt_stitch_net_t *net, int i)
+{
+   stitch_scnt_t cnt[32];
+   memcpy(cnt, net->cnt, sizeof(cnt));
+   int pwr = net->n_supply_pwr;
+
+   int j = i;
+   do {
+      stitch_count_into(cnt, &pwr, &(net->ep[j].last), -1);
+      j = net->ep[j].gnext;
+   } while (j != i);
+
+   return stitch_resolve_counts(cnt, pwr, NULL);
+}
+
+// The same for every end of a group, so it is made once while nothing of
+// the net changes: kept with the group's first end, under a stamp that the
+// caller takes anew (g_stitch_views) whenever what the ends say may have
+// changed.  (A group of G ends, each making the view for itself, took G
+// times G steps.)
+static stitch_ctr_t stitch_group_view(rt_stitch_net_t *net, int i,
+                                      uint64_t stamp)
+{
+   stitch_ep_t *first = &(net->ep[net->ep[i].group]);
+   if (first->gview_at != stamp) {
+      first->gview = stitch_resolve_group(net, i);
+      first->gview_at = stamp;
+   }
+
+   return first->gview;
+}
+
+// The driving value of a member of a net whose signal has no resolution
+// function (calculate_driving_value, which found the member's plug among
+// its live sources): such a signal has the value of ONE source, the first
+// live one, so nothing of what the switches on it bring.  While the rest of
+// the net brings nothing that is left as it is (false): the signal has its
+// driver's own value, when the driver gives it and with its event -- a
+// clock with a switch on it is still a clock.  When the rest of the net
+// drives the signal, its value is what the solver makes of the signal's own
+// sources and of the rest together.  Only for the kinds of logic that the
+// solver has values of.
+static bool stitch_unresolved_driving(rt_model_t *m, rt_nexus_t *n,
+                                      const rt_source_t *plug)
+{
+   stitch_hook_t *h = g_stitch_hooks == NULL
+      ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h == NULL)
+      return false;
+
+   rt_stitch_net_t *net = h->net;
+   const stitch_ep_t *ep = &(net->ep[h->epi]);
+   if (!ep->writes || ep->plug == NULL
+       || plug->u.port.input != &(ep->plug->nexus))
+      return false;
+
+   // The rest of the net, as the plug has it: the member's own
+   // contribution, as it was when the others were last counted, left out
+   const stitch_ctr_t rest = stitch_resolve(net, &(ep->last));
+   if (!stitch_active(&rest))
+      return false;
+
+   const stitch_ctr_t own = stitch_classify(net, ep);
+
+   stitch_scnt_t cnt[32];
+   memset(cnt, 0, sizeof(cnt));
+   int pwr = 0;
+   stitch_count_into(cnt, &pwr, &own, +1);
+   stitch_count_into(cnt, &pwr, &rest, +1);
+   const stitch_ctr_t v = stitch_resolve_counts(cnt, pwr, NULL);
+
+   uint8_t buf[8];
+   size_t sz;
+   stitch_encode(ep->otype, &v, buf, &sz);
+   if (sz != (size_t)n->size * n->width)
+      return false;
+
+   put_driving(m, n, buf);
+   return true;
+}
+
 static void stitch_count_into(stitch_scnt_t *cnt, int *pwr,
                               const stitch_ctr_t *c, int dir)
 {
@@ -21543,11 +22368,29 @@ static void stitch_count_into(stitch_scnt_t *cnt, int *pwr,
       *pwr += dir;
 }
 
+static inline uint64_t stitch_mix(uint64_t x);
+
 static void stitch_count(rt_stitch_net_t *net, const stitch_ctr_t *c, int dir)
 {
    int pwr = net->n_supply_pwr;
    stitch_count_into(net->cnt, &pwr, c, dir);
    net->n_supply_pwr = pwr;
+
+   // Something that was said on a net of a ring -- by a driver, a pin, an
+   // end of any switch -- is said no more, or otherwise (what is said in
+   // its place is counted next).  What the switches of the ring made of
+   // it may be on its way round still, and is not told from what is
+   // driven: the ring is solved from nothing where its lot is next at
+   // rest, before anything of it is asked there (stitch_rounds).  What
+   // only comes to a ring, where nothing was said, leaves nothing behind
+   if (unlikely(net->ring != NULL) && dir < 0 && !g_stitch_lots_stale
+       && stitch_active(c) && !net->ring->ring_dirty) {
+      rt_stitch_net_t *k = net->ring, *lot = k->lot;
+      k->ring_dirty = true;
+      k->ring_dnext = lot->lot_rdhead;
+      lot->lot_rdhead = k;
+      lot->lot_rdhash ^= stitch_mix((uint64_t)(uintptr_t)k + 2);
+   }
 }
 
 // Resolve from counts, optionally excluding one contribution.  Scan
@@ -21759,13 +22602,310 @@ static void stitch_encode(stitch_type_t t, const stitch_ctr_t *c,
       *sz = 4;
       break;
    case STITCH_L3D:
-      *(uint32_t *)out = l3d;
+      memset(out, 0, 8);
+      out[0] = (uint8_t)l3d;
       *sz = 4;
       break;
    case STITCH_STD:
       out[0] = stitch_std_from_l3d[l3d];
       *sz = 1;
       break;
+   }
+}
+
+// The nets that something changed on in this cycle
+static rt_stitch_net_t **g_stitch_dirty = NULL;
+static int g_stitch_dirty_cap = 0;
+
+// Have the kernel come to a net that is to be written, or that has
+// switches to be looked at: a nexus of the solver's own is put among those
+// whose driving value is due, where the outermost member is in that order.
+// (The member itself is not sent for: it would be taken for active, and
+// what it goes into calculated, whether anything of it changed or not --
+// S'transaction toggled.)  The nets of a lot have one such nexus between
+// them: they are looked at and written together, where the kernel comes to
+// that (a net of pins only that switches of the solver's join to nets with
+// members is written with those).  A lot of pins only has no place in that
+// order: it is written in the slot (stitch_run_slot)
+static void stitch_want_flush(rt_model_t *m, rt_stitch_net_t *net)
+{
+   if (!g_stitch_lots_stale && net->lot != NULL
+       && net->lot->lot_fnex != NULL)
+      defer_driving_update(m, net->lot->lot_fnex);
+   else if (net->fnex != NULL)
+      defer_driving_update(m, net->fnex);
+}
+
+static void stitch_mark(rt_stitch_net_t *net)
+{
+   // (its lot is told: the nets of a lot are written together --
+   // stitch_flush_lot.  While the lots are being made anew they are told
+   // when they are made: stitch_lots)
+   if (!g_stitch_lots_stale && net->lot != NULL && net->lot->lot_n > 1
+       && !net->lot_dq) {
+      net->lot_dq = true;
+      net->lot_dnext = net->lot->lot_dhead;
+      net->lot->lot_dhead = net;
+   }
+
+   if (net->dirty)
+      return;
+
+   if (g_stitch_ndirty == g_stitch_dirty_cap) {
+      g_stitch_dirty_cap = MAX(16, g_stitch_dirty_cap * 2);
+      g_stitch_dirty = xrealloc_array(g_stitch_dirty, g_stitch_dirty_cap,
+                                      sizeof(rt_stitch_net_t *));
+   }
+
+   net->dirty = true;
+   g_stitch_dirty[g_stitch_ndirty++] = net;
+
+   if (g_stitch_kphase)
+      stitch_want_flush(get_model(), net);
+}
+
+// What is said on a net changed, or what it is made of: the switches on it
+// that the solver passes values through are looked at before anything of
+// the nets that they join -- its lot -- is written.  The net waits with its
+// lot, and the kernel is sent to the lot: there, when everything that the
+// lot is made of has its value of this cycle, the switches of the lot's
+// nets are looked at (stitch_relax_lot).  Not before: a lot that is looked
+// at with some of this cycle's values and some of the last one's is in a
+// state that it is never in, which a lot with a ring in it may have no
+// answer to
+static void stitch_touch(rt_stitch_net_t *net)
+{
+   if (net->n_sw == 0)
+      return;
+
+   rt_stitch_net_t *lot = g_stitch_lots_stale ? NULL : net->lot;
+
+   // (a member of it is the control of switches of the lot: what that is
+   // to be is asked again -- stitch_live_refresh -- whether the net waits
+   // to be looked at already or not)
+   if (unlikely(net->n_ctlm > 0) && lot != NULL && !net->ctl_stale) {
+      net->ctl_stale = true;
+      net->ctl_snext = lot->lot_chead;
+      lot->lot_chead = net;
+   }
+
+   if (net->relax)
+      return;
+
+   net->relax = true;
+   net->relax_next = NULL;
+
+   if (lot == NULL) {
+      // (the lots are to be made: it goes to its lot when they are)
+      net->relax_next = g_stitch_untied;
+      g_stitch_untied = net;
+      return;
+   }
+
+   if (lot->lot_rtail != NULL)
+      lot->lot_rtail->relax_next = net;
+   else
+      lot->lot_rhead = net;
+   lot->lot_rtail = net;
+
+   if (!lot->lot_rq) {
+      lot->lot_rq = true;
+      lot->lot_rprev = NULL;
+      lot->lot_rnext = g_stitch_rlots;
+      if (g_stitch_rlots != NULL)
+         g_stitch_rlots->lot_rprev = lot;
+      g_stitch_rlots = lot;
+   }
+
+   // (outside the kernel's pass over the driving values the solver's slot
+   // looks at the switches, or the next cycle sends the kernel: stitch_kick)
+   if (g_stitch_kphase && lot != g_stitch_relaxing)
+      stitch_want_flush(get_model(), net);
+}
+
+// A lot has no net left whose switches are to be looked at
+static void stitch_rlot_done(rt_stitch_net_t *lot)
+{
+   if (!lot->lot_rq)
+      return;
+
+   lot->lot_rq = false;
+   if (lot->lot_rprev != NULL)
+      lot->lot_rprev->lot_rnext = lot->lot_rnext;
+   else
+      g_stitch_rlots = lot->lot_rnext;
+   if (lot->lot_rnext != NULL)
+      lot->lot_rnext->lot_rprev = lot->lot_rprev;
+   lot->lot_rnext = lot->lot_rprev = NULL;
+}
+
+// The nets whose switches are to be looked at, all of them in one list
+// (relax_next) and none left with any lot: the lots are to be made anew, or
+// the nets themselves
+static rt_stitch_net_t *stitch_relax_detach(void)
+{
+   rt_stitch_net_t *all = g_stitch_untied;
+   g_stitch_untied = NULL;
+
+   while (g_stitch_rlots != NULL) {
+      rt_stitch_net_t *lot = g_stitch_rlots;
+      if (lot->lot_rtail != NULL) {
+         lot->lot_rtail->relax_next = all;
+         all = lot->lot_rhead;
+      }
+      lot->lot_rhead = lot->lot_rtail = NULL;
+      stitch_rlot_done(lot);
+   }
+
+   return all;
+}
+
+// The kernel is sent to each lot that has switches to be looked at
+// (stitch_touch outside the kernel's pass over the driving values)
+static void stitch_kick(rt_model_t *m)
+{
+   for (rt_stitch_net_t *lot = g_stitch_rlots; lot != NULL;
+        lot = lot->lot_rnext) {
+      if (lot->lot_rhead != NULL)
+         stitch_want_flush(m, lot->lot_rhead);
+   }
+}
+
+// The nexuses that wait in the kernel's heap for their driving values, each
+// put where it is in the kernel's order now: the places were made anew
+// (stitch_lots) after they were sent for -- a driver had its value of this
+// cycle, a net was made (stitch_compose) -- and one that waited at its old
+// place would be calculated before what it is made of, or after what its
+// value goes into
+static void stitch_rekey(rt_model_t *m)
+{
+   g_stitch_rekey = false;
+
+   const int n = heap_size(m->driving_heap);
+   if (n == 0)
+      return;
+
+   LOCAL rt_nexus_t **wait = xmalloc_array(n, sizeof(rt_nexus_t *));
+   for (int i = 0; i < n; i++)
+      wait[i] = heap_extract_min(m->driving_heap);
+   for (int i = 0; i < n; i++)
+      heap_insert(m->driving_heap, wait[i]->rank, wait[i]);
+}
+
+// What the solver's watches saw is counted (stitch_event_cb), and each net
+// that it changed is marked
+static void stitch_drain(rt_model_t *m)
+{
+   static bool draining = false;
+   if (draining)
+      return;
+
+   draining = true;
+   while (g_stitchq.count > 0) {
+      swap_deferq(&g_stitchq_run, &g_stitchq);
+      deferq_run(m, &g_stitchq_run);
+   }
+   draining = false;
+}
+
+// Count anew what an end of a net says; true if that moved
+static bool stitch_recount(rt_stitch_net_t *net, int i, const char *why)
+{
+   stitch_ep_t *ep = &(net->ep[i]);
+   const stitch_ctr_t c = stitch_classify(net, ep);
+   if (c.val == ep->last.val && c.str == ep->last.str
+       && c.flags == ep->last.flags) {
+      if (unlikely(stitch_trace()) && getenv("NVC_STITCH_VISITS") != NULL)
+         fprintf(stderr, "#ST %s net=%p ep=%d as it was (%u,%u,%u)\n", why,
+                 (void *)net, i, c.val, c.str, c.flags);
+      // (a member that is the control of switches of its own lot: what it
+      // is to be may be another although what it says on the net is not --
+      // an uninitialised driver and one that has let go say the same.  The
+      // lot is looked at: stitch_live_controls)
+      if (unlikely(ep->ctl_live))
+         stitch_touch(net);
+      return false;
+   }
+
+   if (stitch_trace())
+      fprintf(stderr, "#ST %s net=%p ep=%d (%u,%u,%u)->(%u,%u,%u)\n", why,
+              (void *)net, i, ep->last.val, ep->last.str, ep->last.flags,
+              c.val, c.str, c.flags);
+
+   stitch_count(net, &(ep->last), -1);
+   stitch_count(net, &c, +1);
+   ep->last = c;
+   net->n_events++;
+   stitch_touch(net);
+   return true;
+}
+
+static void stitch_flush(rt_model_t *m, rt_stitch_net_t *net);
+
+// The solver's slot of a cycle, after the kernel's driving and effective
+// values: what is left.  The nets are written where the kernel comes to
+// them among the driving values (stitch_hook_update_driving); here are
+// those that it did not come to -- a net of pins only, one whose outermost
+// member is off its hook or was waiting for its effective value when
+// something of the net came late -- and what the effective values woke.
+// Everything that changed is counted first, then each net that is left is
+// written, once; what is written may make more due: until nothing is
+static void stitch_run_slot(rt_model_t *m)
+{
+   if (g_stitch_in_slot)
+      return;
+
+   g_stitch_in_slot = true;
+
+   while (g_stitchq.count > 0 || g_stitch_ndirty > 0
+          || g_stitch_rlots != NULL || g_stitch_untied != NULL) {
+      stitch_drain(m);
+
+      // (where the solver passes values through switches: the members
+      // whose own sources changed are counted, and what the switches pass
+      // is worked out, before any net is written)
+      for (int i = 0; g_stitch_nswitch > 0 && i < g_stitch_ndirty; i++) {
+         rt_stitch_net_t *net = g_stitch_dirty[i];
+         for (int j = 0; net->dirty && j < net->nep; j++) {
+            if (net->ep[j].due)
+               (void)stitch_recount(net, j, "due");
+         }
+      }
+      stitch_relax(m);
+
+      // (a net may be marked again while these are written: the next
+      // round)
+      const int n = g_stitch_ndirty;
+      if (n == 0)
+         continue;
+
+      LOCAL rt_stitch_net_t **nets =
+         xmalloc_array(n, sizeof(rt_stitch_net_t *));
+      memcpy(nets, g_stitch_dirty, n * sizeof(rt_stitch_net_t *));
+      g_stitch_ndirty = 0;
+
+      for (int i = 0; i < n; i++) {
+         // (written where the kernel came to it, or twice in the list)
+         if (!nets[i]->dirty)
+            continue;
+
+         nets[i]->dirty = false;
+         stitch_flush(m, nets[i]);
+      }
+   }
+
+   g_stitch_in_slot = false;
+}
+
+// What a write of the solver left to be done (stitch_update_views)
+static void stitch_settle(rt_model_t *m)
+{
+   while (heap_size(m->driving_heap) > 0
+          || heap_size(m->effective_heap) > 0) {
+      while (heap_size(m->driving_heap) > 0)
+         update_driving(m, heap_extract_min(m->driving_heap), true);
+      while (heap_size(m->effective_heap) > 0)
+         update_effective(m, heap_extract_min(m->effective_heap));
    }
 }
 
@@ -21780,15 +22920,27 @@ static void stitch_put(rt_model_t *m, rt_signal_t *s, const uint8_t *val,
    n->vtable->deposit(m, n, val);
 }
 
-static void stitch_update_views(rt_model_t *m, rt_stitch_net_t *net)
+// Each end of a net is given what the rest of the net says: a pin on its
+// 'other, a member on its plug.  The members' values are not calculated
+// here (stitch_flush_ranked, stitch_update_views): one may be asked for on
+// behalf of another (a port of it), and until its view is written the
+// first time it has no source of this net
+static void stitch_write_views(rt_model_t *m, rt_stitch_net_t *net)
 {
    uint8_t buf[8];
    size_t sz;
+   const uint64_t stamp = ++g_stitch_views;
    for (int i = 0; i < net->nep; i++) {
       stitch_ep_t *ep = &(net->ep[i]);
       if (ep->other[0] == NULL)
          continue;
-      stitch_ctr_t v = stitch_resolve(net, &(ep->last));
+      // (what an end of a switch of the solver's hears, the solver made
+      // something of already -- stitch_relax_net -- and no process waits for it)
+      else if (ep->sw_kind != STITCH_SW_NONE)
+         continue;
+      const stitch_ctr_t v = ep->group >= 0
+         ? stitch_group_view(net, i, stamp)
+         : stitch_resolve(net, &(ep->last));
       stitch_encode(ep->otype, &v, buf, &sz);
       if (stitch_trace())
          fprintf(stderr, "#ST vw net=%p ep=%d m=%d view=(%u,%u,%u)\n",
@@ -21801,23 +22953,10 @@ static void stitch_update_views(rt_model_t *m, rt_stitch_net_t *net)
          if (memcmp(ep->plug->shared.data, buf, sz) != 0) {
             memcpy(ep->plug->shared.data, buf, sz);
             ep->plug->nexus.last_event = m->now;   // mark deposited
-            rt_nexus_t *n = ep->mnex;
-            // Full driving update (not the bare vtable method): the
-            // wrapper also walks n->outputs so port fanout and
-            // conversion-function edges see the new value — a switch
-            // ctrl fed through to_std_logic(net) re-evaluates
-            update_driving(m, n, true);
-            // Effective-class members (inout port fanout) publish
-            // through the effective plane
-            if (n->flags & NET_F_EFFECTIVE)
-               update_effective(m, n);
+            ep->wrote = true;
             if (stitch_trace())
-               fprintf(stderr, "#ST plug net=%p ep=%d wrote %u eff now %u "
-                       "nsrc %u vt%d res%d fl%02x\n", (void *)net, i,
-                       buf[0], ep->drv[0]->shared.data[n->offset],
-                       n->n_sources, n->vtable == &nexus_default_vtable,
-                       ep->drv[0]->resolution != NULL, n->flags);
-
+               fprintf(stderr, "#ST plug net=%p ep=%d wrote %u\n",
+                       (void *)net, i, buf[0]);
          }
          continue;
       }
@@ -21837,6 +22976,383 @@ static void stitch_update_views(rt_model_t *m, rt_stitch_net_t *net)
    }
 }
 
+// Is a net written without end in one cycle?  A ring without a delay --
+// nets that go into each other through the functions of ports, closed by
+// shorts, with an inversion on the way -- has no value to settle at, and
+// (unlike a ring with a switch or a process in it) no delta cycle in which
+// the kernel would count it.  The run ends as it does at the limit of delta
+// cycles.
+static bool stitch_runaway(rt_model_t *m, rt_stitch_net_t *net)
+{
+   if (net->count_now != m->now || net->count_delta != m->iteration) {
+      net->count_now = m->now;
+      net->count_delta = m->iteration;
+      net->count = 0;
+   }
+
+   if (likely(++(net->count) <= MAX(m->stop_delta, 100)))
+      return false;
+   else if (!m->force_stop) {
+      diag_t *d = diag_new(DIAG_FATAL, NULL);
+      diag_printf(d, "the net of %s was written %d times in one simulation "
+                  "cycle: it has no value to settle at",
+                  net->path != NULL ? net->path : "a switch", net->count - 1);
+      diag_hint(d, NULL, "nets that go into each other without a delay, "
+                "through the functions of ports and shorts, with an "
+                "inversion on the way");
+      diag_emit(d);
+
+      m->force_stop = true;
+      g_stitch_ran_away = true;
+   }
+
+   return true;
+}
+
+// A net is written in the solver's slot, or when it is registered
+static void stitch_update_views(rt_model_t *m, rt_stitch_net_t *net)
+{
+   if (unlikely(stitch_runaway(m, net)))
+      return;
+
+   // The driving and the effective values of this cycle have been
+   // calculated.  What a write defers -- the driving value of what a member
+   // is a port of, the effective values of the ports below it -- is worked
+   // off here, the actual before its ports as in the update phase, and not
+   // when the next cycle comes: until then a port would show the value
+   // before the last one.  A conversion runs once in a cycle; one that has
+   // run runs again on what changed since (update_driving,
+   // update_effective)
+   const bool settling = g_stitch_settle;
+   g_stitch_settle = true;
+
+   stitch_write_views(m, net);
+
+   for (int i = 0; i < net->nep; i++) {
+      stitch_ep_t *ep = &(net->ep[i]);
+      if (!ep->wrote && !ep->due)
+         continue;
+
+      ep->wrote = ep->due = false;
+      rt_nexus_t *n = ep->mnex;
+      // Full driving update (not the bare vtable method): the wrapper
+      // also walks n->outputs so port fanout and conversion-function
+      // edges see the new value — a switch ctrl fed through
+      // to_std_logic(net) re-evaluates
+      update_driving(m, n, true);
+      // Effective-class members (inout port fanout) publish through the
+      // effective plane
+      if (n->flags & NET_F_EFFECTIVE)
+         update_effective(m, n);
+      stitch_settle(m);
+      if (stitch_trace())
+         fprintf(stderr, "#ST member net=%p ep=%d eff now %u nsrc %u vt%d "
+                 "res%d fl%02x\n", (void *)net, i,
+                 ep->drv[0]->shared.data[n->offset], n->n_sources,
+                 n->vtable == &nexus_default_vtable,
+                 ep->drv[0]->resolution != NULL, n->flags);
+   }
+
+   g_stitch_settle = settling;
+}
+
+// A net that something changed on, in the slot: the members whose own
+// sources changed are counted anew, then the views are written and the
+// members' values calculated (stitch_run_slot)
+static void stitch_flush(rt_model_t *m, rt_stitch_net_t *net)
+{
+   for (int i = 0; i < net->nep; i++) {
+      if (net->ep[i].due)
+         (void)stitch_recount(net, i, "due");
+   }
+
+   // (what the solver's switches make of that)
+   if (stitch_relax_due())
+      stitch_relax(m);
+
+   stitch_update_views(m, net);
+}
+
+// A member's nexus on its hook, around the vtable that it has
+static void stitch_hook_wrap(stitch_hook_t *h, rt_nexus_t *n)
+{
+   h->orig = n->vtable;
+   h->vt   = *(n->vtable);
+   h->vt.update_driving = stitch_hook_update_driving;
+   n->vtable = &(h->vt);
+}
+
+static void stitch_ctl_update_driving(rt_model_t *m, rt_nexus_t *n);
+
+// The nexus of a control that is no member of a net, on its hook
+// (stitch_ctl_update_driving)
+static void stitch_chook_wrap(stitch_hook_t *h, rt_nexus_t *n)
+{
+   h->orig = n->vtable;
+   h->vt   = *(n->vtable);
+   h->vt.update_driving = stitch_ctl_update_driving;
+   n->vtable = &(h->vt);
+}
+
+// ... again, when the kernel has put the nexus back on a plain vtable
+// (nexus_reset_vtable), or on a short one as it calculated its value
+static void stitch_hook_keep(rt_nexus_t *n)
+{
+   stitch_hook_t *h = g_stitch_hooks == NULL
+      ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h != NULL) {
+      if (n->vtable != &(h->vt))
+         stitch_hook_wrap(h, n);
+   }
+   else if (g_stitch_chooks != NULL
+            && (h = ihash_get(g_stitch_chooks, (uintptr_t)n)) != NULL
+            && n->vtable != &(h->vt))
+      stitch_chook_wrap(h, n);
+}
+
+// Has the kernel yet to come, in its pass over the driving values, to an
+// outermost member of the net other than member `self`?  (One that waits
+// for its effective value counts: its net was written in this cycle, and
+// something of it came late.)  The members below an outermost one are not
+// asked: the kernel comes to them before it comes to that
+static bool stitch_awaits(const rt_stitch_net_t *net, int self)
+{
+   // (a net of several wires: the outermost member of each, which is the
+   // first member of the wire)
+   for (int i = 0; i < net->n_wires; i++) {
+      const rt_stitch_net_t *w = net->wires[i];
+      if (w->root < 0)
+         continue;
+
+      const int at = w->at + w->root;
+      const rt_nexus_t *n = net->ep[at].mnex;
+      if (at != self && n != NULL && (n->flags & NET_F_PENDING))
+         return true;
+   }
+
+   return false;
+}
+
+static void stitch_ctl_touch(rt_model_t *m, rt_nexus_t *n,
+                             const rt_stitch_net_t *only,
+                             const rt_stitch_net_t *skip);
+static void stitch_relax_lot(rt_model_t *m, rt_stitch_net_t *lot);
+
+// The kernel's own calculation of a member's value.  A member may be the
+// control of gated switches: they are looked at if its value of this cycle
+// is another than it was (stitch_ctl_value).  The switches of the member's
+// own lot have been looked at already, with the value that the member was
+// to have (stitch_live_controls) -- unless the kernel made another of it (a
+// deposit; nets that go into each other through the functions of ports):
+// then they go by what the kernel writes for the rest of this cycle, and
+// are looked at again; the lots are made anew in the next cycle, where the
+// member is such a control again (g_stitch_rearm)
+static void stitch_member_update(rt_model_t *m, stitch_hook_t *h,
+                                 rt_nexus_t *n)
+{
+   const bool ctl = unlikely(g_stitch_ctls != NULL)
+      && n->width == 1 && n->size == 1
+      && ihash_get(g_stitch_ctls, (uintptr_t)n) != NULL;
+   const uint8_t *val = !ctl ? NULL
+      : (n->flags & NET_F_EFFECTIVE) ? nexus_driving(n) : nexus_effective(n);
+   const uint8_t was = ctl ? *val : 0;
+
+   (*h->orig->update_driving)(m, n);
+   stitch_hook_keep(n);
+
+   if (!ctl)
+      return;
+
+   rt_stitch_net_t *net = h->epi >= 0 ? h->net : NULL;
+   stitch_ep_t *ep = net != NULL ? &(net->ep[h->epi]) : NULL;
+   if (ep != NULL && ep->ctl_live) {
+      if (*val == ep->ctl_val) {
+         if (*val != was)
+            stitch_ctl_touch(m, n, NULL, net->lot);   // (those of other lots)
+         return;
+      }
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST ctl net=%p ep=%d is %u, was to be %u\n",
+                 (void *)net, h->epi, *val, ep->ctl_val);
+
+      ep->ctl_live = false;
+      ep->ctl_val = *val;
+      net->n_ctlm--;
+      if (net->lot != NULL)
+         net->lot->lot_live--;
+      g_stitch_rearm = true;
+      g_stitch_rearm_now = m->now;
+      g_stitch_rearm_delta = m->iteration;
+      stitch_ctl_touch(m, n, NULL, NULL);
+   }
+   else if (*val != was)
+      stitch_ctl_touch(m, n, NULL, NULL);
+}
+
+// Does the value of a member go into something that the kernel comes to no
+// later than `rank`?
+static bool stitch_goes_below(const rt_nexus_t *n, int rank)
+{
+   for (const rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      const rt_nexus_t *to = o->tag == SOURCE_PORT ? o->u.port.output
+         : o->tag == SOURCE_IMPLICIT ? o->u.pseudo.nexus : NULL;
+      if (to != NULL && to != n && to->rank <= rank)
+         return true;
+   }
+
+   return false;
+}
+
+// A net is written where the kernel came to it among the driving values:
+// to the net's own nexus (h is NULL), or to an outermost member, whose
+// hook is h, because a source of that changed (stitch_hook_update_driving).
+// Everything that the net is made of has its value of this cycle: each end
+// is given the view of the rest, and the value of each member whose view or
+// whose own sources changed is calculated, by the kernel's update of it --
+// that of the member the kernel is at here, from where the kernel goes on
+// to what the value goes into.  So a net on which one driver lets go and
+// another takes over in the same cycle is never at the value in between,
+// and neither is a signal that the net's value goes into.
+static void stitch_flush_ranked(rt_model_t *m, rt_stitch_net_t *net,
+                                stitch_hook_t *h)
+{
+   net->dirty = false;
+   if (unlikely(stitch_runaway(m, net))) {
+      // (the kernel is at a member: its own value at least)
+      if (h != NULL) {
+         net->ep[h->epi].wrote = net->ep[h->epi].due = false;
+         stitch_member_update(m, h, net->ep[h->epi].mnex);
+      }
+      return;
+   }
+
+   rt_stitch_net_t *outer = g_stitch_flushing;
+   g_stitch_flushing = net;
+
+   // Written a second time in a cycle: something that the net is made of
+   // came after the kernel had come to the net (a pin whose driver is a
+   // signal assignment to a signal of several sources)
+   const bool again =
+      net->flush_now == m->now && net->flush_delta == m->iteration;
+   net->flush_now = m->now;
+   net->flush_delta = m->iteration;
+
+   stitch_write_views(m, net);
+
+   // (written again: a conversion of a member's value that has run in
+   // this cycle runs again, as in the slot -- update_driving)
+   const bool settling = g_stitch_settle;
+   if (unlikely(again))
+      g_stitch_settle = true;
+
+   // (of a net of several wires, an outermost member that is not the one
+   // the kernel is at may be lower in the kernel's order than the net is:
+   // what its value goes into -- a port's conversion, into a signal that has
+   // another source as well -- may have been calculated in this cycle
+   // already.  It is calculated again, and for the rest of this update
+   // phase a conversion that has run runs again: update_phase)
+   bool twice = false;
+
+   for (int i = 0; i < net->nep; i++) {
+      stitch_ep_t *ep = &(net->ep[i]);
+      if ((h != NULL && i == h->epi) || !ep->is_member || ep->mnex == NULL
+          || (!ep->wrote && !ep->due))
+         continue;
+
+      // (... and of a net of a lot: the lot is where the highest member of
+      // any of its nets is)
+      // (what a member's value goes into comes after the net in the
+      // kernel's order, where that can be had: stitch_lots)
+      if (ep->top
+          && (net->ntops > 1 || (net->lot != NULL && net->lot->lot_n > 1))
+          && net->fnex != NULL
+          && ep->mnex->rank < net->fnex->rank
+          && stitch_goes_below(ep->mnex, net->fnex->rank))
+         g_stitch_settle = twice = true;
+
+      ep->wrote = ep->due = false;
+      update_driving(m, ep->mnex, true);
+   }
+
+   g_stitch_settle = settling || twice;
+
+   if (stitch_trace())
+      fprintf(stderr, "#ST ranked net=%p at %d again %d twice %d (+%d)\n",
+              (void *)net, h != NULL ? h->epi : -1, again, twice,
+              m->iteration);
+
+   if (h != NULL) {
+      stitch_ep_t *ep = &(net->ep[h->epi]);
+      rt_nexus_t *n = ep->mnex;
+      ep->wrote = ep->due = false;
+      n->flags &= ~NET_F_PENDING;
+      stitch_member_update(m, h, n);
+
+      if (unlikely(again)) {
+         for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+            if (o->tag == SOURCE_PORT && o->u.port.conv_func != NULL)
+               o->u.port.conv_func->when = TIME_HIGH;
+         }
+      }
+   }
+
+   g_stitch_flushing = outer;
+}
+
+// Has the kernel yet to come to an outermost member of a net of the lot
+// that `net` is of, other than member `self` of `net`?  (As stitch_awaits
+// has it for the wires of one net.)  Asked where the kernel is at the place
+// of the lot: the members that it is to come to are in its heap by then,
+// and each is gone from there once it is calculated -- so the members are
+// gone through once in a cycle, however often this is asked (a lot of a
+// thousand nets whose members all change would be gone through a thousand
+// times)
+static bool stitch_lot_awaits(rt_model_t *m, const rt_stitch_net_t *net,
+                              int self)
+{
+   rt_stitch_net_t *lot = net->lot;
+   const rt_nexus_t *me = self < 0 ? NULL : net->ep[self].mnex;
+
+   if (lot->lot_cur_now != m->now || lot->lot_cur_delta != m->iteration) {
+      lot->lot_cur_now = m->now;
+      lot->lot_cur_delta = m->iteration;
+      lot->lot_cur = 0;
+   }
+
+   while (lot->lot_cur < lot->lot_ntops) {
+      const rt_nexus_t *n = lot->lot_tops[lot->lot_cur];
+      if (n != me && (n->flags & NET_F_PENDING))
+         return true;
+      lot->lot_cur++;
+   }
+
+   return false;
+}
+
+// A net is written where the kernel came to it (stitch_flush_ranked), and
+// with it the other nets of its lot that something changed on: what the
+// switches of the lot pass has been worked out for all of them
+// (stitch_relax_lot), so that no net of the lot is at a value that it does not
+// keep.  The others first: the kernel goes on from the member that it is at
+static void stitch_flush_lot(rt_model_t *m, rt_stitch_net_t *net,
+                             stitch_hook_t *h)
+{
+   rt_stitch_net_t *lot = net->lot;
+   if (lot != NULL && lot->lot_n > 1) {
+      for (rt_stitch_net_t *o; (o = lot->lot_dhead) != NULL; ) {
+         lot->lot_dhead = o->lot_dnext;
+         o->lot_dnext = NULL;
+         o->lot_dq = false;
+         if (o != net && o->dirty)
+            stitch_flush_ranked(m, o, NULL);
+      }
+   }
+
+   if (h != NULL || net->dirty)
+      stitch_flush_ranked(m, net, h);
+}
+
 // The member hook's update_driving (stitch_hook_t)
 static void stitch_hook_update_driving(rt_model_t *m, rt_nexus_t *n)
 {
@@ -21846,24 +23362,132 @@ static void stitch_hook_update_driving(rt_model_t *m, rt_nexus_t *n)
       (*nexus_default_vtable.update_driving)(m, n);
       return;
    }
-   (*h->orig->update_driving)(m, n);
 
-   stitch_ep_t *ep = &(h->net->ep[h->epi]);
+   rt_stitch_net_t *net = h->net;
+
+   if (unlikely(h->epi < 0)) {
+      // The net's own nexus (stitch_want_flush): the kernel has come to
+      // where the net is in the order of the driving values, which is
+      // where the highest of its members is.  The members below that have
+      // been counted, and so has what the pins say (update_phase).  If the
+      // kernel has yet to come to a member of that rank (a source of it
+      // changed), the net is written there; if a member waits for its
+      // effective value (something of the net came late), in the slot
+      //
+      // A net that switches of the solver's join to others is written with
+      // them: the lot is where the highest member of any of its nets is,
+      // and what the switches pass is worked out there, when everything
+      // that the lot is made of has its value of this cycle and before any
+      // of its nets is written (stitch_relax_lot)
+      if (!g_stitch_kphase)
+         return;
+
+      // (what the solver's watches saw is counted first: a pin that says
+      // something else, a control that has another value)
+      if (g_stitchq.count > 0)
+         stitch_drain(m);
+
+      rt_stitch_net_t *lot = g_stitch_lots_stale ? NULL : net->lot;
+      const bool lotted = lot != NULL && lot->lot_n > 1;
+      const bool looks = lot != NULL && lot->lot_rhead != NULL;
+      if (!looks && !net->dirty && !(lotted && lot->lot_dhead != NULL))
+         return;
+      else if (lotted ? stitch_lot_awaits(m, net, -1)
+               : net->root < 0 ? false
+               : net->ntops == 1
+               ? (net->ep[net->root].mnex->flags & NET_F_PENDING) != 0
+               : stitch_awaits(net, -1))
+         return;
+
+      if (looks)
+         stitch_relax_lot(m, lot);
+
+      if (net->dirty || (lotted && lot->lot_dhead != NULL))
+         stitch_flush_lot(m, net, NULL);
+      return;
+   }
+
+   stitch_ep_t *ep = &(net->ep[h->epi]);
+
+   if (g_stitch_kphase && g_stitch_flushing != net) {
+      // The kernel's update came to the member: one of its own sources
+      // changed.  What the member says itself is counted now: its sources
+      // have their values of this cycle
+      const bool moved = stitch_recount(net, h->epi, "hook");
+      ep->due = true;
+
+      // The net is written here if this is its outermost member; of a
+      // net of several wires, if it is one of them, of the rank that the
+      // net's own nexus has, and the kernel has no other member of the net
+      // left to come to (one whose sources changed in this cycle as well).
+      // Of a lot of several nets likewise: where the highest of the lot's
+      // members is, when the kernel has come to all of them
+      const bool lotted = net->lot != NULL && net->lot->lot_n > 1;
+      const bool here = ep->top
+         && ((net->ntops == 1 && !lotted)
+             || (net->fnex != NULL && n->rank >= net->fnex->rank
+                 && !(lotted ? stitch_lot_awaits(m, net, h->epi)
+                      : stitch_awaits(net, h->epi))));
+
+      if (!here) {
+         // Its value is calculated with its net's, where the kernel comes
+         // to the net: with the view of the rest of the net as this cycle
+         // leaves it.  Calculated here it would be the value of the new
+         // sources and the old view, which the member is never at.
+         // Nothing waits for the value meanwhile: what a member that is
+         // not an outermost one goes into is the next member, which has
+         // nothing of it but through the solver (source_value)
+         stitch_mark(net);
+         return;
+      }
+
+      // The outermost member.  The other members have been counted (the
+      // kernel comes to them before it), and so has what the pins say
+      // (update_phase; what the solver's watches saw since is counted
+      // here); what the switches of the lot pass is worked out now
+      if (g_stitchq.count > 0)
+         stitch_drain(m);
+
+      if (!g_stitch_lots_stale && net->lot != NULL
+          && net->lot->lot_rhead != NULL)
+         stitch_relax_lot(m, net->lot);
+
+      if (moved || net->dirty || (lotted && net->lot->lot_dhead != NULL)) {
+         // The net is written and this member's value calculated, from
+         // where the kernel goes on to what the value goes into
+         stitch_flush_lot(m, net, h);
+      }
+      else {
+         // Nothing moved that the rest of the net hears of, nor what
+         // this member hears: its own value is all there is to do
+         ep->due = false;
+         stitch_member_update(m, h, n);
+      }
+      return;
+   }
+
+   stitch_member_update(m, h, n);
+
+   if (g_stitch_kphase)
+      return;   // (asked for by its net, which is being written)
+
+   // Outside the kernel's update (the slot, a net as it is registered, a
+   // force or a deposit by a process): what the member says itself may
+   // have moved without an event on it
    if (ep->watch == NULL || ep->watch->wakeable.pending)
       return;   // a re-classification is due already
-   const stitch_ctr_t c = stitch_classify(h->net, ep);
+   const stitch_ctr_t c = stitch_classify(net, ep);
    if (c.val != ep->last.val || c.str != ep->last.str
        || c.flags != ep->last.flags) {
       if (stitch_trace())
          fprintf(stderr, "#ST hook net=%p ep=%d (%u,%u,%u)->(%u,%u,%u)\n",
-                 (void *)h->net, h->epi, ep->last.val, ep->last.str,
+                 (void *)net, h->epi, ep->last.val, ep->last.str,
                  ep->last.flags, c.val, c.str, c.flags);
       wakeup_one(m, &(ep->watch->wakeable));
    }
 }
 
-// Put member endpoint i's nexus on its hook -- again after something
-// (add_source, force, release) set the nexus back on a plain vtable
+// Put member endpoint i's nexus on its hook
 static void stitch_hook_install(rt_stitch_net_t *net, int i)
 {
    stitch_ep_t *ep = &(net->ep[i]);
@@ -21871,6 +23495,18 @@ static void stitch_hook_install(rt_stitch_net_t *net, int i)
    if (!ep->is_member || n == NULL
        || n->vtable->update_driving == stitch_hook_update_driving)
       return;
+
+   // (the control of a switch that was no member of a net until here: the
+   // member's hook sees to that as well -- stitch_member_update)
+   if (g_stitch_chooks != NULL) {
+      stitch_hook_t *c = ihash_get(g_stitch_chooks, (uintptr_t)n);
+      if (c != NULL) {
+         if (n->vtable == &(c->vt))
+            n->vtable = c->orig;
+         ihash_put(g_stitch_chooks, (uintptr_t)n, NULL);
+         free(c);
+      }
+   }
 
    if (g_stitch_hooks == NULL)
       g_stitch_hooks = ihash_new(64);
@@ -21881,10 +23517,7 @@ static void stitch_hook_install(rt_stitch_net_t *net, int i)
    }
    h->net  = net;
    h->epi  = i;
-   h->orig = n->vtable;
-   h->vt   = *(n->vtable);
-   h->vt.update_driving = stitch_hook_update_driving;
-   n->vtable = &(h->vt);
+   stitch_hook_wrap(h, n);
 }
 
 // Contributor event: O(1) counts transition, then refresh views.  The
@@ -21893,8 +23526,11 @@ static void stitch_hook_install(rt_stitch_net_t *net, int i)
 static void stitch_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
                             void *user)
 {
-   rt_model_t *m = get_model();
-   rt_stitch_net_t *net = user;
+   // The watch is on a wire; the net is what the wire is part of now
+   rt_stitch_net_t *wire = user;
+   rt_stitch_net_t *net = wire->comp;
+   const int base = net == wire ? 0 : wire->at;
+   bool changed = false;
 
    net->n_events++;
 
@@ -21902,10 +23538,12 @@ static void stitch_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
       fprintf(stderr, "#ST cb net=%p sig=%s\n", (void *)net,
               s->where ? istr(tree_ident(s->where)) : "?");
 
-   for (int i = 0; i < net->nep; i++) {
+   for (int i = base; i < base + wire->nep; i++) {
       stitch_ep_t *ep = &(net->ep[i]);
       if (ep->drv[0] != s && ep->drv[1] != s && ep->drv[2] != s)
          continue;
+      else if (ep->sw_kind != STITCH_SW_NONE)
+         continue;   // (what its process gave it: nothing to the solver)
       if (ep->is_member)
          stitch_hook_install(net, i);
       stitch_ctr_t c = stitch_classify(net, ep);
@@ -21913,12 +23551,3802 @@ static void stitch_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
          fprintf(stderr, "#ST ev net=%p ep=%d (%u,%u,%u)->(%u,%u,%u)\n",
                  (void *)net, i, ep->last.val, ep->last.str, ep->last.flags,
                  c.val, c.str, c.flags);
-      stitch_count(net, &(ep->last), -1);
-      stitch_count(net, &c, +1);
-      ep->last = c;
+      if (c.val != ep->last.val || c.str != ep->last.str
+          || c.flags != ep->last.flags) {
+         stitch_count(net, &(ep->last), -1);
+         stitch_count(net, &c, +1);
+         ep->last = c;
+         changed = true;
+      }
    }
 
-   stitch_update_views(m, net);
+   // The net is written when everything that changed in this cycle is
+   // counted (stitch_run_slot), not for each thing that changed
+   if (changed) {
+      stitch_touch(net);
+      stitch_mark(net);
+   }
+}
+
+// ---- Wires and shorts (#75) -------------------------------------------
+//
+// A net as it is registered is a WIRE: a signal, the ports on the way to it
+// that have a value of their own, and the pins on it.  A short between two
+// wires (sv_alias in the design; x_stitch_short while it runs) makes them
+// one net: what drives one of them is on the other in the same cycle, as
+// on one wire, and what a pin on one of them hears is what everything on
+// either says.
+//
+// The solver's nets -- what is counted, written, and asked for a strength
+// -- are made of the wires: a wire alone is its own net, and the wires
+// that shorts join are a net of several, with the ends of all of them and
+// an outermost member for each (stitch_compose).  Shorts come and go while
+// the simulation runs (a board plugged in, a parasitic taken out for a
+// short and put back, another back-annotation tried); the wires stay as
+// they were registered, and the nets are made anew from them.
+
+// The shorts, by the two wires that each is between (a before b by their
+// addresses): a table with open addressing.  A pair that had a short and
+// has none (n is 0) keeps its place until the table is made anew
+typedef struct {
+   rt_stitch_net_t *a, *b;
+   int              n;      // how many shorts there are between the two
+} stitch_short_t;
+
+static stitch_short_t *g_stitch_shorts = NULL;
+static unsigned g_stitch_shorts_cap = 0;    // (a power of two)
+static unsigned g_stitch_shorts_used = 0;   // The places that have a pair
+static int g_stitch_nshorts = 0;            // The pairs that have a short
+
+static inline unsigned stitch_short_hash(const rt_stitch_net_t *a,
+                                         const rt_stitch_net_t *b)
+{
+   uint64_t h = (uint64_t)(uintptr_t)a * UINT64_C(0x9E3779B97F4A7C15)
+      ^ (uint64_t)(uintptr_t)b * UINT64_C(0xC2B2AE3D27D4EB4F);
+   h ^= h >> 29;
+   return (unsigned)h;
+}
+
+// The place of the pair of wires in the table; with `add`, a place is
+// made for a pair that has none (its count 0).  NULL if it has none
+static stitch_short_t *stitch_short_slot(rt_stitch_net_t *a,
+                                         rt_stitch_net_t *b, bool add)
+{
+   if (a > b) {
+      rt_stitch_net_t *t = a;
+      a = b;
+      b = t;
+   }
+
+   if (add && (g_stitch_shorts_used + 1) * 2 > g_stitch_shorts_cap) {
+      // The table is made anew, of the pairs that have a short: twice the
+      // size if those alone fill a quarter of it
+      stitch_short_t *old = g_stitch_shorts;
+      const unsigned old_cap = g_stitch_shorts_cap;
+
+      if (old_cap == 0)
+         g_stitch_shorts_cap = 64;
+      else if ((unsigned)g_stitch_nshorts * 4 >= old_cap)
+         g_stitch_shorts_cap = old_cap * 2;
+
+      g_stitch_shorts = xcalloc_array(g_stitch_shorts_cap,
+                                      sizeof(stitch_short_t));
+      g_stitch_shorts_used = 0;
+
+      for (unsigned i = 0; i < old_cap; i++) {
+         if (old[i].a == NULL || old[i].n == 0)
+            continue;
+
+         unsigned at = stitch_short_hash(old[i].a, old[i].b)
+            & (g_stitch_shorts_cap - 1);
+         while (g_stitch_shorts[at].a != NULL)
+            at = (at + 1) & (g_stitch_shorts_cap - 1);
+         g_stitch_shorts[at] = old[i];
+         g_stitch_shorts_used++;
+      }
+
+      free(old);
+   }
+
+   if (g_stitch_shorts_cap == 0)
+      return NULL;
+
+   for (unsigned at = stitch_short_hash(a, b) & (g_stitch_shorts_cap - 1);;
+        at = (at + 1) & (g_stitch_shorts_cap - 1)) {
+      stitch_short_t *sh = &(g_stitch_shorts[at]);
+      if (sh->a == a && sh->b == b)
+         return sh;
+      else if (sh->a == NULL) {
+         if (!add)
+            return NULL;
+
+         sh->a = a;
+         sh->b = b;
+         sh->n = 0;
+         g_stitch_shorts_used++;
+         return sh;
+      }
+   }
+}
+
+// The wires by their names, as stitch_name has a name: by the path of the
+// wire's signal, and by those of the ports that the wire is reached through
+static shash_t *g_stitch_by_name = NULL;
+
+// A name as the wires are kept by it: ".top.u1.w", "top.u1.w" and
+// ":TOP:U1:W" are one name
+static char *stitch_name(const char *path)
+{
+   while (*path == '.' || *path == ':')
+      path++;
+
+   const size_t len = strlen(path);
+   char *p = xmalloc(len + 1);
+   for (size_t i = 0; i <= len; i++)
+      p[i] = path[i] == ':' ? '.' : tolower((unsigned char)path[i]);
+
+   return p;
+}
+
+static void stitch_name_wire(const char *path, rt_stitch_net_t *wire)
+{
+   if (g_stitch_by_name == NULL)
+      g_stitch_by_name = shash_new(256);
+
+   LOCAL char *name = stitch_name(path);
+   shash_put(g_stitch_by_name, name, wire);
+}
+
+// The wire by a name of it
+static rt_stitch_net_t *stitch_find_wire(const char *path)
+{
+   if (path == NULL || *path == 0 || g_stitch_by_name == NULL)
+      return NULL;
+
+   LOCAL char *name = stitch_name(path);
+   return shash_get(g_stitch_by_name, name);
+}
+
+// Is a name that of a wire of the solver's?  (nvc_vhpi_stitch_short: a
+// signal that is none yet is made one)
+bool x_stitch_is_wire(const char *path)
+{
+   return stitch_find_wire(path) != NULL;
+}
+
+// Can a signal be made a wire here?  Among the processes, as a wire is
+// registered: not before the first cycle (another plugin may yet register a
+// net of the same signal: the wire would be there twice), and not inside an
+// update phase (the sources of the signal are being walked)
+bool x_stitch_can_register(void)
+{
+   rt_model_t *m = get_model_or_null();
+   return m != NULL && m->iteration >= 0 && !g_stitch_slot_due;
+}
+
+// ... if not, `fn` is called before the next update phase, and a cycle
+// comes for it
+void x_stitch_defer(void (*fn)(void))
+{
+   g_stitch_deferred = fn;
+
+   rt_model_t *m = get_model_or_null();
+   if (m != NULL && m->can_create_delta)
+      m->next_is_delta = true;
+}
+
+// A short between two wires is put in (on) or taken out.  The wires are
+// named as stitch_find_wire has them.  Shorts between two wires are
+// counted: the two are one net while there is one.  The nets are made anew
+// where the kernel next calculates driving values (update_phase), and a
+// cycle comes for that: a short that a process puts in or takes out is
+// there, or gone, in the next cycle, as a signal that it assigns to has
+// its value.  False if a name is no wire of the solver's, or there is no
+// short between the two to take out.
+bool x_stitch_short(const char *path_a, const char *path_b, bool on)
+{
+   rt_stitch_net_t *a = stitch_find_wire(path_a);
+   rt_stitch_net_t *b = stitch_find_wire(path_b);
+   if (a == NULL || b == NULL)
+      return false;
+   else if (a == b)
+      return on;   // One wire: nothing to join, and no short to take out
+
+   stitch_short_t *sh = stitch_short_slot(a, b, on);
+
+   bool changed = false;
+   if (on)
+      changed = sh->n++ == 0;
+   else if (sh == NULL || sh->n == 0)
+      return false;
+   else
+      changed = --(sh->n) == 0;
+
+   if (changed)
+      g_stitch_nshorts += on ? 1 : -1;
+
+   if (stitch_trace())
+      fprintf(stderr, "#ST short %s %s %s: %d between them%s\n",
+              on ? "in" : "out", a->path, b->path, sh->n,
+              changed ? ", nets change" : "");
+
+   if (changed) {
+      g_stitch_stale = true;
+
+      // (a cycle has to come for it, as for anything that wakes the
+      // solver outside an update phase: wake_stitch)
+      // (... where one may: a short that is changed when a time step is
+      // over is there in the first cycle of the next)
+      rt_model_t *m = get_model_or_null();
+      if (m != NULL && m->can_create_delta)
+         m->next_is_delta = true;
+   }
+
+   return true;
+}
+
+static rt_stitch_net_t *stitch_cls(rt_stitch_net_t *w)
+{
+   while (w->cls != w) {
+      w->cls = w->cls->cls;
+      w = w->cls;
+   }
+   return w;
+}
+
+// A net as the kernel has it from here on: what its ends say counted, its
+// members' hooks on it, and its place in the order of the kernel's driving
+// values (stitch_want_flush).  (The solver's watches are on the wires, and
+// find the net through them: stitch_event_cb)
+static void stitch_runtime(rt_stitch_net_t *r)
+{
+   memset(r->cnt, 0, sizeof(r->cnt));
+   r->n_supply_pwr = 0;
+   r->root = -1;
+   r->ntops = 0;
+
+   int rank = 0;
+   for (int i = 0; i < r->nep; i++) {
+      stitch_ep_t *ep = &(r->ep[i]);
+      stitch_count(r, &(ep->last), +1);
+
+      if (!ep->is_member)
+         continue;
+
+      if (ep->top) {
+         if (r->root < 0)
+            r->root = i;
+         r->ntops++;
+      }
+
+      if (ep->mnex != NULL) {
+         rank = MAX(rank, ep->mnex->rank);
+         stitch_hook_t *h = ihash_get(g_stitch_hooks, (uintptr_t)ep->mnex);
+         if (h != NULL) {
+            h->net = r;
+            h->epi = i;
+         }
+      }
+   }
+
+   // The net is where the highest of its members is in the kernel's
+   // order.  (The nexus that says so is that of one of its wires; those
+   // of the others are the net's as well, so that none is that of a net
+   // that is no more)
+   // (... and its nexus where the highest of its lot is: stitch_lots)
+   r->own_rank = rank;
+   if (r->fnex != NULL)
+      r->fnex->rank = rank;
+
+   for (int i = 0; i < MAX(r->n_wires, 1); i++) {
+      rt_nexus_t *fnex = r->n_wires == 0 ? r->fnex : r->wires[i]->fnex;
+      stitch_hook_t *fh = fnex == NULL
+         ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)fnex);
+      if (fh != NULL)
+         fh->net = r;
+   }
+}
+
+typedef struct {
+   uintptr_t other;
+   int       idx;
+} stitch_gkey_t;
+
+static int stitch_gkey_cmp(const void *a, const void *b)
+{
+   const stitch_gkey_t *x = a, *y = b;
+   if (x->other != y->other)
+      return x->other < y->other ? -1 : 1;
+   return x->idx - y->idx;
+}
+
+// The ends of a net that are switches to one and the same other net are a
+// group (stitch_resolve_group): what one of them hears of the net leaves
+// out what all of them say.  Each end of a switch has the number of the
+// wire that the switch's other end is on (oid); the other net is the net
+// that this wire is part of now.  So the groups change with the shorts: two
+// switches from two wires to a third are in parallel once a short joins the
+// two.  The other net may be the ends' own (a short across a switch): its
+// two ends are then a group with each other, each hears the net without
+// the other, and the switch is nothing, as one whose two ends are on one
+// wire is.
+//
+// As a net is registered (composed false) the other wires are taken as they
+// are named: each a net of its own, whether the solver has it or not.
+//
+// keys and next have room for each end of the net.  True if the groups are
+// not what they were.
+static bool stitch_group(rt_stitch_net_t *r, bool composed,
+                         stitch_gkey_t *keys, int32_t *next)
+{
+   int nk = 0;
+   for (int i = 0; i < r->nep; i++) {
+      stitch_ep_t *ep = &(r->ep[i]);
+      next[i] = i;
+      ep->group = -1;
+      if (ep->is_member || ep->oid < 0)
+         continue;
+
+      // (a wire that the solver does not have is a net of its own)
+      uintptr_t other = ((uintptr_t)ep->oid << 1) | 1;
+      if (composed && g_stitch_by_id != NULL) {
+         const rt_stitch_net_t *w =
+            ihash_get(g_stitch_by_id, (uint64_t)ep->oid + 1);
+         if (w != NULL)
+            other = (uintptr_t)w->comp;
+      }
+      keys[nk++] = (stitch_gkey_t){ other, i };
+   }
+
+   if (nk > 1)
+      qsort(keys, nk, sizeof(stitch_gkey_t), stitch_gkey_cmp);
+
+   // The ends of each group in a ring, in their order; one end alone is
+   // no group
+   for (int k = 0; k < nk; ) {
+      int e = k + 1;
+      while (e < nk && keys[e].other == keys[k].other)
+         e++;
+
+      for (int j = k; e - k > 1 && j < e; j++) {
+         next[keys[j].idx] = keys[j + 1 < e ? j + 1 : k].idx;
+         r->ep[keys[j].idx].group = keys[k].idx;
+      }
+
+      k = e;
+   }
+
+   bool changed = false;
+   for (int i = 0; i < r->nep; i++) {
+      if (r->ep[i].gnext != next[i]) {
+         r->ep[i].gnext = next[i];
+         changed = true;
+      }
+   }
+
+   // The ends whose switch has its other end on this very net say nothing
+   // on it while that is so: the switch is nothing.  An end of a switch that
+   // the solver passes values through says nothing from here on -- not only
+   // when its switch is next looked at (stitch_relax_net): a control of the
+   // lot's own, which is asked before that (stitch_rounds), would go by
+   // what the switch passed between two nets that are one net now.  When
+   // the short is gone it says what its switch passes (stitch_carry_ends).
+   // (One that its process passes values through says, when the short is
+   // gone, what the process last gave it -- what it heard on the one net --
+   // until the process has run.)
+   for (int k = 0; k < nk; k++) {
+      stitch_ep_t *ep = &(r->ep[keys[k].idx]);
+      const bool across = keys[k].other == (uintptr_t)r;
+      if (across == ep->across)
+         continue;
+
+      ep->across = across;
+      changed = true;
+
+      if (ep->sw_kind == STITCH_SW_NONE) {
+         ep->mute = across;
+         (void)stitch_recount(r, keys[k].idx, "across");
+      }
+      else if (across && stitch_active(&(ep->last))) {
+         const stitch_ctr_t none = { 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+         if (stitch_trace())
+            fprintf(stderr, "#ST across net=%p ep=%d (%u,%u,%u)->(0,0,2)\n",
+                    (void *)r, keys[k].idx, ep->last.val, ep->last.str,
+                    ep->last.flags);
+
+         stitch_count(r, &(ep->last), -1);
+         ep->last = none;
+      }
+   }
+
+   return changed;
+}
+
+// ---- The switches that the solver passes values through (#75) ----------
+//
+// A switch of the library (sv_tran.vhd) is a process: what each end says
+// is what the switch makes of what its other end hears, a'driver :=
+// f(b'other).  Left to the process, a value takes a delta cycle to cross a
+// switch, and the nets on its way are meanwhile at values that they do not
+// keep; when the shorts between wires change, what the processes last
+// passed is of nets that are no more.  A pass switch has no delay (IEEE
+// 1800, 28.8), and what each kind of the library makes of a value is known
+// here (stitch_pass).  So the solver is told the switches
+// (x_stitch_switch) and passes the values itself: in the update phase,
+// when what is said on a net changed (stitch_touch), each switch on it
+// gives its other end what it makes of what is heard there now, which may
+// change the next net, and so on (stitch_relax_lot) -- all before a net is
+// written.  The process of such a switch is given nothing and asked
+// nothing: the solver does not write the 'other of its ends, and does not
+// look at their 'driver.
+//
+// A LOT is the nets that such switches join (stitch_lots): a value on one
+// of them is on all of them in the same cycle.  The lot has one place in
+// the kernel's order, where the highest member of any of its nets is (and
+// after the controls of its gated switches); there its switches are looked
+// at, and then its nets are written, together (stitch_flush_lot).  Each
+// lot has the nets that wait to be looked at (stitch_touch), and they are
+// looked at there and nowhere else: a lot that is looked at where the
+// kernel is at another lot has some of its values of this cycle and some
+// of the last one's.
+//
+// Lots that control each other -- a net of each is the control of a switch
+// of the next, round a ring of them -- have no order: they are ONE lot
+// (stitch_lots, stitch_lot_rings), and a control that is a net of its own
+// lot is worked out with the lot (stitch_relax_lot, stitch_live_controls).
+//
+// What goes through a lot that is a tree -- any number of switches between
+// two nets counting as one link, since what one of them hears leaves out
+// what the others between the same two nets say (stitch_resolve_group) --
+// is what its drivers say and nothing else: what a switch passes from net
+// M to net N is made of what is said on M by all but the switches to N,
+// and so of the part of the tree that is behind M.  Whatever the ends said
+// before, once each has been looked at after what it hears last changed
+// they say that.  So nothing is asked and nobody waits when the nets are
+// made anew of the wires (stitch_compose): the ends on the nets that
+// changed are looked at.
+//
+// In a ring of nets and switches a value that is on its way round is not
+// told from one that is driven, and would stay when its driver lets go.
+// A lot with a ring in it is therefore solved from nothing whenever
+// something changed on it: its switches say nothing, and then pass what
+// the drivers say until nothing changes.  (That takes the nets of the lot
+// each time, where a tree takes the nets that change.)
+
+// The other end of the switch that `e` is an end of, and the net that it is
+// on now
+static inline stitch_ep_t *stitch_peer(const stitch_ep_t *e,
+                                       rt_stitch_net_t **on)
+{
+   rt_stitch_net_t *w = e->sw_wire, *c = w->comp;
+   *on = c;
+   return &(c->ep[(c == w ? 0 : w->at) + e->sw_at]);
+}
+
+// (logic3ds_pkg.weaken_strength: every strength that is not here to none)
+static const uint8_t stitch_weaken[32] = {
+   [16] = 8, [9] = 5, [8] = 4, [5] = 3, [4] = 2, [3] = 0, [2] = 3,
+};
+
+// What a switch makes of what one of its ends hears, for its other end to
+// say: `kind` of switch, in the kind of logic `t` that its ends are of,
+// with its control at `ctl` (a value of std_ulogic).  As the processes of
+// the library have it (sv_tran.vhd), bit for bit: the value is put in the
+// switch's kind of logic as the end's 'other would have it, the switch's
+// function is applied to that, and the result is read as the other end's
+// 'driver would be.
+//
+//   behavioral (std_ulogic, logic3d)    tran, rtran: as it is.  Gated: with
+//      the control uncertain the value bit and "uncertain"; off, the value
+//      bit alone
+//   strength (logic3ds)    tran: supply becomes strong.  rtran, rtranif:
+//      one strength weaker.  Gated: with the control uncertain the value
+//      is unknown; off, nothing
+static stitch_ctr_t stitch_pass(stitch_sw_t kind, stitch_type_t t,
+                                uint8_t ctl, const stitch_ctr_t *heard)
+{
+   uint8_t buf[8];
+   size_t sz;
+   stitch_encode(t, heard, buf, &sz);
+
+   // The control of a gated switch, as to_logic3d has it: uncertain, or
+   // the switch is off (tranif0 and rtranif0 at one, the others at zero)
+   bool uncertain = false, off = false;
+   if (kind >= STITCH_SW_TRANIF0) {
+      const uint8_t c = stitch_l3d_from_std[ctl < 9 ? ctl : 1];
+      const bool if0 = kind == STITCH_SW_TRANIF0 || kind == STITCH_SW_RTRANIF0;
+      uncertain = (c & 4) != 0;
+      off = !uncertain && ((c & 1) != 0) == if0;
+   }
+
+   switch (t) {
+   case STITCH_L3DS:
+      {
+         stitch_ctr_t c = { buf[0], buf[1], buf[2] };
+         if (kind == STITCH_SW_TRAN) {
+            if (c.str == STITCH_ST_SUPPLY)
+               c.str = STITCH_ST_STRONG;          // l3ds_cap_supply
+         }
+         else if (kind == STITCH_SW_RTRAN || kind == STITCH_SW_RTRANIF0
+                  || kind == STITCH_SW_RTRANIF1)
+            c.str = stitch_weaken[c.str & 31];    // l3ds_weaken
+
+         if (uncertain)
+            c.flags = STITCH_FL_UNKNOWN;          // l3ds_set_unknown
+         else if (off)
+            c = (stitch_ctr_t){ 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+         return c;
+      }
+
+   case STITCH_L3D:
+      {
+         uint8_t x = buf[0] & 7;
+         if (uncertain)
+            x = (x & 1) + 4;
+         else if (off)
+            x = x & 1;
+         return stitch_classify_raw(STITCH_L3D, &x);
+      }
+
+   case STITCH_STD:
+      return stitch_classify_raw(STITCH_STD, buf);
+   }
+
+   return (stitch_ctr_t){ 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+}
+
+// Are the switches on a net looked at without end in one cycle?  What goes
+// through switches settles: each takes what it hears and gives what it
+// makes of that, and in a lot without a ring every end is looked at once
+// for each thing that changes behind it.  A ring is solved from nothing
+// (stitch_from_nothing), where what the switches pass can only grow --
+// unless a switch of it makes less of more (a gated switch of the
+// behavioral kind that is off or whose control is uncertain; one of the
+// behavioral kind beside switches of the strength kind): such a ring is
+// solved in rounds, and only where those go round are its nets looked at
+// here, one after the other.  (A gated switch that a net of its own lot
+// turns off, which turns it on again, is seen to where the controls are
+// worked out: stitch_relax_live.)  The run ends as it does at the limit of
+// delta cycles.
+//
+// A lot with controls of its own is solved from nothing many times in a
+// cycle, and so is each ring of it (stitch_rounds) -- a ring of many
+// stages once for each stage that is turned over: there the looks are
+// counted for each such solving (g_stitch_solve).  The rounds have their
+// own limit.
+static uint64_t g_stitch_solve = 0;
+
+static bool stitch_relax_runaway(rt_model_t *m, rt_stitch_net_t *net)
+{
+   if (net->relax_now != m->now || net->relax_delta != m->iteration
+       || net->relax_solve != g_stitch_solve) {
+      net->relax_now = m->now;
+      net->relax_delta = m->iteration;
+      net->relax_solve = g_stitch_solve;
+      net->relax_count = 0;
+   }
+
+   if (likely(++(net->relax_count) <= MAX(m->stop_delta, 1000)))
+      return false;
+   else if (!m->force_stop) {
+      diag_t *d = diag_new(DIAG_FATAL, NULL);
+      diag_printf(d, "the switches on the net of %s were looked at %d times "
+                  "in one simulation cycle: the nets that they join have no "
+                  "value to settle at",
+                  net->path != NULL ? net->path : "a switch",
+                  net->relax_count - 1);
+      diag_hint(d, NULL, "a gated switch that a net of its own turns off "
+                "and on again with no delay, or a ring of switches in which "
+                "one makes less of more (a gated switch of the behavioral "
+                "kind that is off, or whose control is uncertain)");
+      diag_emit(d);
+
+      m->force_stop = true;
+      g_stitch_ran_away = true;
+   }
+
+   return true;
+}
+
+static inline bool stitch_check(void)
+{
+   static int check = -1;
+   if (check < 0)
+      check = getenv("NVC_STITCH_CHECK") != NULL;
+   return check;
+}
+
+// (stitch_relax_check: the nets are not marked for what changes on them)
+static bool g_stitch_quiet = false;
+
+// A switch whose control is a net of its own lot, and not known, passes
+// nothing for now (stitch_relax_lot)
+static bool g_stitch_defer = false;
+
+// ... and so does a gated switch of the behavioral kind that is off, or
+// whose control is uncertain, while a lot is solved from nothing
+// (stitch_from_nothing); how many times that was so
+static bool g_stitch_defer_leak = false;
+static int g_stitch_leaks = 0;
+
+// Is a gated switch off, or its control uncertain?  (As stitch_pass has
+// it)
+static inline bool stitch_sw_blocked(uint8_t kind, uint8_t ctl)
+{
+   if (kind < STITCH_SW_TRANIF0)
+      return false;
+
+   const uint8_t c = stitch_l3d_from_std[ctl < 9 ? ctl : 1];
+   const bool if0 = kind == STITCH_SW_TRANIF0 || kind == STITCH_SW_RTRANIF0;
+   return (c & 4) != 0 || ((c & 1) != 0) == if0;
+}
+
+// The control with which a gated switch is off (as std_ulogic has it)
+static inline uint8_t stitch_sw_off_ctl(uint8_t kind)
+{
+   const bool if0 = kind == STITCH_SW_TRANIF0 || kind == STITCH_SW_RTRANIF0;
+   return if0 ? 3 /* '1' */ : 2 /* '0' */;
+}
+
+// The switches are looked at in rounds (stitch_rounds): what an end is to
+// say is kept until every net of the round has been looked at
+typedef struct {
+   struct _rt_stitch_net *on;
+   stitch_ep_t           *e;
+   stitch_ctr_t           c;
+} stitch_pend_t;
+
+static bool           g_stitch_sync = false;
+static stitch_pend_t *g_stitch_pend = NULL;
+static int            g_stitch_npend = 0;
+static int            g_stitch_pend_cap = 0;
+
+// Which ends of the switches on a net are looked at (stitch_relax_net).
+// 0: all of them.  1: those of the switches of a ring, where one ring of
+// a lot with controls of its own is solved from nothing
+// (stitch_lot_rings_of, stitch_from_nothing)
+static int g_stitch_part = 0;
+
+// The controls of a lot's own that are asked now are asked before the
+// rings of the lot are solved from nothing (stitch_live_refresh): one that
+// is given another value is marked (ctl_turned); how many are
+static bool g_stitch_turning = false;
+static int g_stitch_nturned = 0;
+
+// (stitch_rings_solve: the nets of a lot that wait, set aside while its
+// rings are solved)
+static struct _rt_stitch_net **g_stitch_hop = NULL;
+static int                     g_stitch_hop_cap = 0;
+
+// ... and what changed since the rounds began, as one number: the same
+// number, the same state (what every end says, what every control of the
+// lot's own is)
+static uint64_t g_stitch_lhash = 0;
+static uint32_t g_stitch_epoch = 1;
+
+// ... and what the controls of the lot's own are, likewise
+// (stitch_live_held)
+static uint64_t g_stitch_chash = 0;
+
+// ... and all of it since a lot's switches were begun to be looked at
+// (stitch_relax_live)
+static uint64_t g_stitch_xhash = 0;
+
+static inline uint64_t stitch_mix(uint64_t x)
+{
+   x ^= x >> 30;
+   x *= UINT64_C(0xbf58476d1ce4e5b9);
+   x ^= x >> 27;
+   x *= UINT64_C(0x94d049bb133111eb);
+   x ^= x >> 31;
+   return x;
+}
+
+static inline uint64_t stitch_hash_end(const stitch_ep_t *e,
+                                       const stitch_ctr_t *c)
+{
+   return stitch_mix((uint64_t)(uintptr_t)e * UINT64_C(0x9e3779b97f4a7c15)
+                     + ((uint64_t)c->val | (uint64_t)c->str << 8
+                        | (uint64_t)c->flags << 16) + 1);
+}
+
+static inline uint64_t stitch_hash_ctl(const stitch_ep_t *e, uint8_t val,
+                                       bool forced)
+{
+   return stitch_mix((uint64_t)(uintptr_t)e * UINT64_C(0xc2b2ae3d27d4eb4f)
+                     + ((uint64_t)val | (uint64_t)forced << 8) + 7);
+}
+
+static inline bool stitch_ctl_uncertain(uint8_t ctl)
+{
+   return (stitch_l3d_from_std[ctl < 9 ? ctl : 1] & 4) != 0;
+}
+
+// What a gated switch goes by: its control at 0, at 1, or uncertain (2)
+static inline int stitch_ctl_class(uint8_t ctl)
+{
+   const uint8_t c = stitch_l3d_from_std[ctl < 9 ? ctl : 1];
+   return (c & 4) != 0 ? 2 : (c & 1);
+}
+
+// The next of the nets of a lot whose switches are to be looked at
+static rt_stitch_net_t *stitch_relax_pop(rt_stitch_net_t *lot)
+{
+   rt_stitch_net_t *net = lot->lot_rhead;
+   if (net == NULL)
+      return NULL;
+
+   lot->lot_rhead = net->relax_next;
+   if (lot->lot_rhead == NULL)
+      lot->lot_rtail = NULL;
+   net->relax = false;
+   net->relax_next = NULL;
+   return net;
+}
+
+// A lot is solved from nothing: every end of its switches says nothing,
+// and all of its nets are to be looked at.  Or one `ring` of it: every end
+// of the switches of the ring, and the nets of the ring
+static void stitch_relax_reset(rt_stitch_net_t *lot, rt_stitch_net_t *ring)
+{
+   const stitch_ctr_t none = { 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+
+   for (rt_stitch_net_t *o = ring != NULL ? ring : lot; o != NULL;
+        o = ring != NULL ? o->ring_next : o->lot_next) {
+      bool said = false;
+      for (int i = 0; i < o->nep; i++) {
+         stitch_ep_t *e = &(o->ep[i]);
+         if (e->sw_kind == STITCH_SW_NONE || (ring != NULL && !e->ring))
+            continue;
+         else if (stitch_active(&(e->last))) {
+            stitch_count(o, &(e->last), -1);
+            said = true;
+         }
+         g_stitch_xhash ^= stitch_hash_end(e, &(e->last))
+            ^ stitch_hash_end(e, &none);
+         e->last = none;
+      }
+
+      // (what it loses, if the switches do not say it again)
+      if (said && !g_stitch_quiet)
+         stitch_mark(o);
+      stitch_touch(o);
+   }
+}
+
+// The value of the control of a gated switch in this cycle.
+//
+// A control that is a member of a net of the switch's own lot has no value
+// of this cycle until the lot is written, and the lot cannot be written
+// until its switches have been looked at: the switch goes by what the
+// member is to be, as the net is now (stitch_live_controls).
+//
+// Any other control has it as its driving value, from where the kernel
+// calculated that: a member of a net of another lot from where its lot was
+// written (the lot of the switch comes after that lot: stitch_lots), a
+// signal that is no member from where the kernel came to it (the lot comes
+// after it).  Its effective value may be put only when all the driving
+// values are calculated.  Only a port that has its value from what it is
+// mapped to has it as its effective value
+static inline uint8_t stitch_ctl_value(const stitch_ep_t *p)
+{
+   if (p->sw_ctl_net != NULL) {
+      const stitch_ep_t *c = &(p->sw_ctl_net->ep[p->sw_ctl_epi]);
+      if (c->ctl_live)
+         return c->ctl_forced ? 1 /* 'X' */ : c->ctl_val;
+   }
+
+   rt_nexus_t *n = p->sw_ctl;
+   if (p->sw_ctl_drv && (n->flags & NET_F_EFFECTIVE))
+      return *(const uint8_t *)nexus_driving(n);
+
+   return *(const uint8_t *)nexus_effective(n);
+}
+
+// What member `i` of a net would be if the net were written now: what the
+// kernel makes of the member's own sources and of the rest of the net as
+// it is at this moment (stitch_write_views, stitch_member_update), asked
+// without writing anything.  The view of the rest is on the member's plug
+// while the kernel's own calculation runs, and what that would put is kept
+// (put_driving).  False if it cannot be had so: a deposit waits on the
+// member, which the calculation would take
+static bool stitch_live_value(rt_model_t *m, rt_stitch_net_t *net, int i,
+                              uint8_t *out)
+{
+   stitch_ep_t *ep = &(net->ep[i]);
+   rt_nexus_t *n = ep->mnex;
+   stitch_hook_t *h = g_stitch_hooks == NULL
+      ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h == NULL || h->orig == NULL || ep->plug == NULL)
+      return false;
+
+   if (n->n_sources > 0) {
+      for (const rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (s->tag == SOURCE_DEPOSIT && !s->disconnected)
+            return false;
+      }
+   }
+
+   const stitch_ctr_t v = stitch_resolve(net, &(ep->last));
+   uint8_t buf[8], was[8];
+   size_t sz;
+   stitch_encode(ep->otype, &v, buf, &sz);
+
+   uint8_t *plug = ep->plug->shared.data;
+   const uint64_t stamp = ep->plug->nexus.last_event;
+   const bool differs = memcmp(plug, buf, sz) != 0;
+   if (differs) {
+      memcpy(was, plug, sz);
+      memcpy(plug, buf, sz);
+      ep->plug->nexus.last_event = m->now;   // (as stitch_write_views)
+   }
+
+   g_stitch_probe = n;
+   (*h->orig->update_driving)(m, n);
+   const bool got = g_stitch_probe == NULL;
+   g_stitch_probe = NULL;
+
+   if (differs) {
+      memcpy(plug, was, sz);
+      ep->plug->nexus.last_event = stamp;
+   }
+
+   stitch_hook_keep(n);
+
+   *out = g_stitch_probe_val;
+   return got;
+}
+
+// The members of a net that are controls of switches of the net's own lot:
+// what each is to be, as the net is now.  The switches of the lot that have
+// a control whose value is another than they last went by are looked at.
+static void stitch_live_controls(rt_model_t *m, rt_stitch_net_t *net)
+{
+   for (int i = 0; i < net->nep; i++) {
+      stitch_ep_t *ep = &(net->ep[i]);
+      if (!ep->ctl_live)
+         continue;
+
+      uint8_t v;
+      if (!stitch_live_value(m, net, i, &v) || v == ep->ctl_val)
+         continue;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST live net=%p ep=%d %u->%u\n", (void *)net, i,
+                 ep->ctl_val, v);
+
+      const uint64_t hx = stitch_hash_ctl(ep, ep->ctl_val, ep->ctl_forced)
+         ^ stitch_hash_ctl(ep, v, ep->ctl_forced);
+      g_stitch_lhash ^= hx;
+      g_stitch_chash ^= hx;
+      g_stitch_xhash ^= hx;
+      // (before the rings of the lot are solved: is a gated switch another
+      // for this -- on, off, or neither -- or is it only another value of
+      // the same?)
+      if (unlikely(g_stitch_turning) && ep->ctl_turned == 0
+          && stitch_ctl_class(ep->ctl_val) != stitch_ctl_class(v)) {
+         ep->ctl_turned = stitch_ctl_class(ep->ctl_val) == 2
+            || stitch_ctl_class(v) == 2 ? 2 : 1;
+         g_stitch_nturned++;
+      }
+
+      ep->ctl_val = v;
+      ep->ctl_epoch = g_stitch_epoch;
+      stitch_ctl_touch(m, ep->mnex, net->lot, NULL);
+   }
+}
+
+// (The rings of the lot have been solved: no control is one that was given
+// another value before that)
+static void stitch_live_unturn(rt_stitch_net_t *lot)
+{
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++)
+         o->ep[i].ctl_turned = 0;
+   }
+
+   g_stitch_nturned = 0;
+}
+
+// The switches on one net: each gives its other end what it makes of what
+// is heard on this net now
+static void stitch_relax_net(rt_model_t *m, rt_stitch_net_t *net)
+{
+   const stitch_ctr_t none = { 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+
+   uint64_t stamp = ++g_stitch_views;
+   for (int i = 0; i < net->nep; i++) {
+      const stitch_ep_t *p = &(net->ep[i]);
+      if (p->sw_kind == STITCH_SW_NONE)
+         continue;
+      else if (unlikely(g_stitch_part != 0) && !p->ring)
+         continue;   // (the switches of a ring alone: g_stitch_part)
+
+      // The switch's other end says what the switch makes of what this
+      // end hears: the net without what this end says, or without what
+      // the ends of its group say -- the switches between the same two
+      // nets.  A switch across a short, both ends on one net, is nothing
+      rt_stitch_net_t *on;
+      stitch_ep_t *e = stitch_peer(p, &on);
+      stitch_ctr_t c = none;
+      if (on != net) {
+         uint8_t ctl = p->sw_ctl == NULL ? 0 : stitch_ctl_value(p);
+         bool silent = false;
+         if (unlikely(g_stitch_defer) && p->sw_ctl_net != NULL
+             && p->sw_ctl_net->ep[p->sw_ctl_epi].ctl_live
+             && !p->sw_ctl_net->ep[p->sw_ctl_epi].ctl_forced
+             && stitch_ctl_uncertain(ctl))
+            silent = true;   // (until the lot has come to rest without it)
+         else if (unlikely(g_stitch_part == 1) && p->sw_ctl_net != NULL
+                  && p->sw_ctl_net->ep[p->sw_ctl_epi].ctl_turned != 0) {
+            // (turned by the drivers of this cycle, while a ring is solved
+            // by itself: as one that is off -- or nothing, where its
+            // control was or is neither 0 nor 1: stitch_rounds)
+            if (p->sw_ctl_net->ep[p->sw_ctl_epi].ctl_turned == 2)
+               silent = true;
+            else
+               ctl = stitch_sw_off_ctl(p->sw_kind);
+         }
+
+         if (silent)
+            ;
+         else if (unlikely(g_stitch_defer_leak) && p->otype == STITCH_L3D
+                  && stitch_sw_blocked(p->sw_kind, ctl))
+            g_stitch_leaks++;   // (nothing, likewise: stitch_from_nothing)
+         else {
+            const stitch_ctr_t v = p->group >= 0
+               ? stitch_group_view(net, i, stamp)
+               : stitch_resolve(net, &(p->last));
+            c = stitch_pass(p->sw_kind, p->otype, ctl, &v);
+         }
+      }
+
+      if (c.val == e->last.val && c.str == e->last.str
+          && c.flags == e->last.flags)
+         continue;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST pass net=%p ep=%d -> net=%p ep=%d "
+                 "(%u,%u,%u)->(%u,%u,%u)\n", (void *)net, i, (void *)on,
+                 (int)(e - on->ep), e->last.val, e->last.str,
+                 e->last.flags, c.val, c.str, c.flags);
+
+      if (g_stitch_sync) {
+         // (a round: said when every net of the round has been looked at)
+         if (unlikely(g_stitch_npend == g_stitch_pend_cap)) {
+            g_stitch_pend_cap = MAX(64, g_stitch_pend_cap * 2);
+            g_stitch_pend = xrealloc_array(g_stitch_pend, g_stitch_pend_cap,
+                                           sizeof(stitch_pend_t));
+         }
+         g_stitch_pend[g_stitch_npend++] = (stitch_pend_t){ on, e, c };
+         continue;
+      }
+
+      g_stitch_xhash ^= stitch_hash_end(e, &(e->last))
+         ^ stitch_hash_end(e, &c);
+      stitch_count(on, &(e->last), -1);
+      stitch_count(on, &c, +1);
+      e->last = c;
+      on->n_events++;
+      if (!g_stitch_quiet)
+         stitch_mark(on);
+      stitch_touch(on);
+
+      // (what is said on this very net changed: the views of its groups
+      // are of before)
+      if (on == net)
+         stamp = ++g_stitch_views;
+   }
+}
+
+static int stitch_rounds(rt_model_t *m, rt_stitch_net_t *lot, bool hold,
+                         bool force);
+static int stitch_from_nothing(rt_model_t *m, rt_stitch_net_t *lot,
+                               rt_stitch_net_t *ring);
+static void stitch_live_runaway(rt_model_t *m, rt_stitch_net_t *lot,
+                                int rounds);
+
+// NVC_STITCH_CHECK: a lot whose switches were looked at is solved once more
+// from nothing, and each end of its switches has to say what it said.  (In
+// a lot without a ring what the ends say is made of what the drivers say
+// and of nothing that the ends said before: here that is held against
+// what they do say, in every cycle.  A lot with a ring is solved from
+// nothing in the first place.)  A lot with controls of its own is solved
+// with its switches as they have come to be, and each of those controls
+// has to be what the lot was worked out with: the lot is at rest.
+static void stitch_relax_check(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   int n = 0;
+   for (const rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next)
+      n += o->n_sw;
+   if (n == 0)
+      return;
+
+   LOCAL stitch_ctr_t *was = xmalloc_array(n, sizeof(stitch_ctr_t));
+   int k = 0;
+   for (const rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next) {
+      for (int i = 0; i < o->nep && k < n; i++) {
+         if (o->ep[i].sw_kind != STITCH_SW_NONE)
+            was[k++] = o->ep[i].last;
+      }
+   }
+
+   g_stitch_quiet = true;
+   if (lot->lot_cyclic || lot->lot_live > 0) {
+      if (stitch_from_nothing(m, lot, NULL) != 0) {
+         while (stitch_relax_pop(lot) != NULL)
+            ;
+         g_stitch_quiet = false;
+         return;
+      }
+   }
+   else {
+      stitch_relax_reset(lot, NULL);
+      for (rt_stitch_net_t *net; (net = stitch_relax_pop(lot)) != NULL; ) {
+         if (net->n_sw > 0 && !m->force_stop
+             && !stitch_relax_runaway(m, net))
+            stitch_relax_net(m, net);
+      }
+   }
+   g_stitch_quiet = false;
+
+   k = 0;
+   for (const rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next) {
+      for (int i = 0; i < o->nep && k < n; i++) {
+         const stitch_ep_t *e = &(o->ep[i]);
+         if (e->sw_kind == STITCH_SW_NONE)
+            continue;
+
+         const stitch_ctr_t w = was[k++];
+         if ((w.val == e->last.val && w.str == e->last.str
+              && w.flags == e->last.flags)
+             || (!stitch_active(&w) && !stitch_active(&(e->last)))
+             || m->force_stop)
+            continue;
+
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "net solver check: on the net of %s end %d of a "
+                     "switch says (%u,%u,%u), and (%u,%u,%u) where the nets "
+                     "that the switches join are solved from nothing",
+                     o->path != NULL ? o->path : "a switch", i, w.val,
+                     w.str, w.flags, e->last.val, e->last.str,
+                     e->last.flags);
+         diag_emit(d);
+
+         m->force_stop = true;
+         g_stitch_ran_away = true;
+      }
+   }
+
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep && !m->force_stop; i++) {
+         const stitch_ep_t *c = &(o->ep[i]);
+         uint8_t v;
+         if (!c->ctl_live || !stitch_live_value(m, o, i, &v)
+             || v == c->ctl_val)
+            continue;
+
+         diag_t *d = diag_new(DIAG_FATAL, NULL);
+         diag_printf(d, "net solver check: member %d of the net of %s, the "
+                     "control of switches of its own lot, is to be %u, and "
+                     "the lot was worked out with it at %u", i,
+                     o->path != NULL ? o->path : "a switch", v, c->ctl_val);
+         diag_emit(d);
+
+         m->force_stop = true;
+         g_stitch_ran_away = true;
+      }
+   }
+}
+
+// The controls of a lot that are members of its own nets are given what
+// they are to be, as their nets are now (stitch_live_controls): those of
+// the nets on which something changed since they last were, or -- `all` --
+// every one of the lot.  The switches whose control has another value for
+// that are to be looked at.  `drop`: none is asked (the lot is looked at
+// with its switches as they are).  `again`: a net of a ring is asked, and
+// waits all the same -- it is asked once more when its ring has been
+// solved from nothing (stitch_rounds): what goes round the ring still is
+// in what it is given now, and the drivers of this cycle are in it too
+static void stitch_live_refresh(rt_model_t *m, rt_stitch_net_t *lot, bool all,
+                                bool drop, bool again)
+{
+   rt_stitch_net_t *stale = lot->lot_chead;
+   lot->lot_chead = NULL;
+
+   for (rt_stitch_net_t *o = stale, *next; o != NULL; o = next) {
+      next = o->ctl_snext;
+      if (unlikely(again) && o->ring != NULL) {
+         o->ctl_snext = lot->lot_chead;
+         lot->lot_chead = o;
+         if (!all && !drop && o->n_ctlm > 0) {
+            g_stitch_turning = true;
+            stitch_live_controls(m, o);
+            g_stitch_turning = false;
+         }
+         continue;
+      }
+
+      o->ctl_stale = false;
+      o->ctl_snext = NULL;
+      if (!all && !drop && o->n_ctlm > 0)
+         stitch_live_controls(m, o);
+   }
+
+   for (rt_stitch_net_t *o = all ? lot->lot_cnets : NULL; o != NULL;
+        o = o->ctl_cnext)
+      stitch_live_controls(m, o);
+}
+
+// The switches of the lot whose control is a member of a net of the lot and
+// is not known are to be looked at: they say nothing from here on, or what
+// they make of an unknown control (g_stitch_defer)
+static void stitch_live_unknown(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         const stitch_ep_t *c = &(o->ep[i]);
+         if (c->ctl_live && stitch_ctl_uncertain(c->ctl_val))
+            stitch_ctl_touch(m, c->mnex, lot, NULL);
+      }
+   }
+}
+
+// The lot's switches are begun to be looked at: no control of its own is
+// taken for unknown yet
+static void stitch_live_begin(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   if (likely(!lot->lot_forced))
+      return;
+
+   lot->lot_forced = false;
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         stitch_ep_t *c = &(o->ep[i]);
+         if (c->ctl_live && c->ctl_forced) {
+            g_stitch_xhash ^= stitch_hash_ctl(c, c->ctl_val, false)
+               ^ stitch_hash_ctl(c, c->ctl_val, true);
+            c->ctl_forced = false;
+            stitch_ctl_touch(m, c->mnex, lot, NULL);
+         }
+      }
+   }
+}
+
+// The controls of the lot that had another value since the lot was in the
+// state that it has come back to (`all`: every control of the lot's own)
+// do not settle: a switch that its own net turns off, which turns it on
+// again; two that do so to each other.  Such a control is neither 0 nor 1:
+// it is taken for UNKNOWN, and its switches pass what they make of that.
+// (That is a state at rest if the control then shows an unknown --
+// stitch_live_settled.)  How many there were
+static int stitch_live_force(rt_model_t *m, rt_stitch_net_t *lot, bool all)
+{
+   int n = 0;
+
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         stitch_ep_t *c = &(o->ep[i]);
+         if (!c->ctl_live || c->ctl_forced
+             || (!all && c->ctl_epoch != g_stitch_epoch))
+            continue;
+
+         const uint64_t hx = stitch_hash_ctl(c, c->ctl_val, false)
+            ^ stitch_hash_ctl(c, c->ctl_val, true);
+         g_stitch_lhash ^= hx;
+         g_stitch_xhash ^= hx;
+         c->ctl_forced = true;
+         lot->lot_forced = true;
+         n++;
+
+         if (stitch_trace())
+            fprintf(stderr, "#ST live net=%p ep=%d would not settle: "
+                    "unknown\n", (void *)o, i);
+
+         stitch_ctl_touch(m, c->mnex, lot, NULL);
+      }
+   }
+
+   return n;
+}
+
+// The lot is at rest with controls of its own taken for unknown: that is
+// said, once for each wire
+static void stitch_live_warn(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   for (rt_stitch_net_t *o = lot->lot_cnets; o != NULL; o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         const stitch_ep_t *c = &(o->ep[i]);
+         rt_stitch_net_t *wire = c->wire;
+         if (!c->ctl_live || !c->ctl_forced || wire == NULL
+             || wire->osc_warned || m->force_stop)
+            continue;
+
+         wire->osc_warned = true;
+         diag_t *d = diag_new(DIAG_WARN, NULL);
+         diag_printf(d, "the switches that %s controls do not settle with "
+                     "it at 0 or 1: it is taken for unknown",
+                     wire->path != NULL ? wire->path : "a net");
+         diag_hint(d, NULL, "a gated switch that a net of its own turns "
+                   "off and on again with no delay");
+         diag_emit(d);
+      }
+   }
+}
+
+// Does every control of the lot that was taken for unknown show an unknown?
+static bool stitch_live_settled(const rt_stitch_net_t *lot)
+{
+   for (const rt_stitch_net_t *o = lot->lot_cnets; o != NULL;
+        o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         const stitch_ep_t *c = &(o->ep[i]);
+         if (c->ctl_live && c->ctl_forced
+             && !stitch_ctl_uncertain(c->ctl_val))
+            return false;
+      }
+   }
+
+   return true;
+}
+
+// The switches on the nets of a lot that wait are looked at until none
+// waits (stitch_relax_net), each net as its turn comes: a lot without a
+// ring and with no control of its own, in which what the ends come to say
+// does not depend on the order.  False if that had no end
+static bool stitch_relax_run(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   for (rt_stitch_net_t *net; (net = stitch_relax_pop(lot)) != NULL; ) {
+      if (unlikely(stitch_relax_runaway(m, net))) {
+         while (stitch_relax_pop(lot) != NULL)
+            ;
+         return false;
+      }
+
+      stitch_relax_net(m, net);
+   }
+
+   return !m->force_stop;
+}
+
+// (stitch_rounds, stitch_relax_live: the switches of a lot were looked at
+// round after round, without end)
+static void stitch_live_runaway(rt_model_t *m, rt_stitch_net_t *lot,
+                                int rounds)
+{
+   if (!m->force_stop) {
+      const rt_stitch_net_t *at =
+         lot->lot_rhead != NULL ? lot->lot_rhead : lot;
+      diag_t *d = diag_new(DIAG_FATAL, NULL);
+      diag_printf(d, "the switches on the net of %s were looked at %d times "
+                  "in one simulation cycle: the nets that they join have no "
+                  "value to settle at",
+                  at->path != NULL ? at->path : "a switch", rounds);
+      diag_hint(d, NULL, "a gated switch that a net of its own turns off "
+                "and on again with no delay, or a ring of switches in which "
+                "one makes less of more (a gated switch of the behavioral "
+                "kind that is off, or whose control is uncertain)");
+      diag_emit(d);
+
+      m->force_stop = true;
+      g_stitch_ran_away = true;
+   }
+
+   while (stitch_relax_pop(lot) != NULL)
+      ;
+}
+
+// The switches of a lot are looked at in ROUNDS.  In each round every net
+// that waits is looked at with what is said on the nets as the round
+// before left them, and what the ends of its switches are to say for that
+// is said when all of them have been looked at: which makes more nets
+// wait, for the next round.  Before a round, each control of the lot's own
+// on a net that the round before changed is given what it is to be, as its
+// net is now (stitch_live_refresh; not with `hold`: the switches stay as
+// they are), and its switches are looked at in this round.  So a round is
+// what a delta cycle is where the switches are processes -- every switch
+// goes by what the cycle before left, its control and what it hears alike
+// -- with nothing written, and nothing scheduled: and the lot comes to what
+// the processes would come to, in whatever order its nets were declared.
+//
+// 0: the lot is at rest -- no net waits.  1: it has come back to a state
+// that it was in before, so it would go round for ever (the nets that wait
+// are left waiting); with `force`, the controls of its own that had another
+// value on the way are taken for unknown instead (stitch_live_force) and
+// the rounds go on -- 1 only if there was no such control.  -1: the rounds
+// went on for longer than the limit of delta cycles and four times the
+// ends of the lot's switches, and the run is ended.
+//
+// (A state that came back is seen by one number for each state -- what
+// every end says, what every control is, which nets wait -- held against
+// the number of an earlier round, which is taken anew at every power of
+// two: Brent's way of finding a cycle.)
+//
+// A lot with RINGS in it (stitch_lot_rings_of).  What is on its way round a
+// ring is not told from what is driven, and the rounds go by it: the wire
+// of a ring whose driver let go shows what the ring still says, and a
+// switch that the wire controls passes, or is shut, for a value that is no
+// more; a switch that turns itself off through a ring is held where it is
+// by what it passed.  So where something that was said on a net of a ring
+// is said no more, or otherwise (stitch_count) -- its driver let go or has
+// another value, a switch stopped passing to it -- the ring is solved from
+// nothing, with the gated switches in it as they are (stitch_rings_solve):
+// its switches say nothing, and then pass what its drivers say, and what
+// the other switches of the lot say on its nets, until nothing changes;
+// and the controls that are nets of the ring are given what they are to
+// be, as those nets are then.
+//
+// That is done where the lot is AT REST, and nowhere else: before the
+// first round, where the lot rested and its drivers have their values of
+// this cycle; and wherever the rounds have come to rest, after which they
+// go on if a control is another for it.
+//
+// Before the first round every control on a net on which something changed
+// is asked, so that a gated switch goes by what its control is in this
+// cycle -- also a control on a net of a ring, as that net is with the
+// drivers of this cycle and with what its switches said before; it is
+// asked once more when its ring has been solved.  A switch that is turned
+// for that -- its control was at 0 and is at 1, or the other way round --
+// is as one that is OFF while the rings are solved (ctl_turned): it says
+// nothing, or what a switch of the behavioral kind that is off makes of a
+// value.  One whose control was or is neither 0 nor 1 says nothing (as any
+// switch does at first whose control is not known).  Both are looked at in
+// the round that follows.  So the rings are solved with the gated switches
+// in them as they WERE, but for those that the drivers of this cycle have
+// turned: one that is shut passes no more -- a switch that held itself on
+// by its own wire's driver does not go on doing so on what its other end
+// is driven to in the cycle in which that driver lets go -- and one that
+// is opened passes from the first round on, a round a switch, as it would
+// in no ring.  (What still goes round a ring can only keep such a control
+// where it was, or make it unknown, until the ring is solved.)
+//
+// While the rounds go, a value crosses the switches of a ring a round a
+// switch, as it crosses any other: a ring that is solved from nothing in
+// the middle of that would have, all round it and at once, values that
+// are still on their way to it -- past switches that the rounds shut
+// before the values come.
+static inline void stitch_hop_add(rt_stitch_net_t *net, int *n)
+{
+   if (net->hop)
+      return;
+
+   if (unlikely(*n == g_stitch_hop_cap)) {
+      g_stitch_hop_cap = MAX(64, g_stitch_hop_cap * 2);
+      g_stitch_hop = xrealloc_array(g_stitch_hop, g_stitch_hop_cap,
+                                    sizeof(rt_stitch_net_t *));
+   }
+
+   net->hop = true;
+   g_stitch_hop[(*n)++] = net;
+}
+
+// May a switch pass while its lot is looked at?  A gated switch of the
+// strength kind that is off passes nothing, and it stays off where its
+// control is no net of the lot's own: that has its value of this cycle
+// before the lot is looked at (stitch_ctl_value).  Any other may: a plain
+// one; one that is on, or whose control is not known; one whose control
+// is a net of the lot, which the rounds may turn on; one of the
+// behavioral kind, which makes something of nothing when it is off
+static inline bool stitch_sw_may_pass(const stitch_ep_t *p)
+{
+   if (p->sw_kind < STITCH_SW_TRANIF0 || p->otype != STITCH_L3DS
+       || p->sw_ctl == NULL || p->sw_ctl_net != NULL)
+      return true;
+
+   const uint8_t ctl = stitch_ctl_value(p);
+   return stitch_ctl_uncertain(ctl) || !stitch_sw_blocked(p->sw_kind, ctl);
+}
+
+// May something go ROUND a ring while its lot is looked at from here?
+// The rings of a lot are made of all its switches (stitch_lot_rings_of);
+// a switch that passes nothing in this look closes none.  The switches
+// between two nets of the ring are a link, and a link passes if one of
+// its switches may (stitch_sw_may_pass) -- or says something still: one
+// that was turned off in this cycle and has not been looked at since, so
+// that what it passed is on the ring.  Where the links that pass close no
+// ring, nothing can go round: whatever is said on a net of the ring is
+// said for what a driver says, and comes by one way.  What the drivers
+// say now, and what they say no more, the rounds see to, a round a
+// switch, as in a lot that has no ring: there is nothing for the ring to
+// be solved from nothing for, and all round it at once.
+//
+// (The nets of the ring are walked to down the links that pass, from each
+// that was not walked to yet.  A link that passes to a net which was
+// walked to already -- not the one above, and not one that was come to
+// from here -- closes a ring.)
+static bool stitch_ring_round(rt_stitch_net_t *k)
+{
+   for (rt_stitch_net_t *o = k; o != NULL; o = o->ring_next)
+      o->dfs_in = 0;
+
+   for (rt_stitch_net_t *s = k; s != NULL; s = s->ring_next) {
+      if (s->dfs_in != 0)
+         continue;
+
+      s->dfs_in = 1;
+      s->dfs_i = 0;
+      s->dfs_up = NULL;
+
+      for (rt_stitch_net_t *v = s; v != NULL; ) {
+         if (v->dfs_i >= v->nep) {
+            v = v->dfs_up;
+            continue;
+         }
+
+         const stitch_ep_t *p = &(v->ep[v->dfs_i++]);
+         if (!p->ring)
+            continue;
+
+         rt_stitch_net_t *o;
+         const stitch_ep_t *e = stitch_peer(p, &o);
+         if (o == v || o == v->dfs_up)
+            continue;   // (the link that led here)
+         else if (o->dfs_in != 0 && o->dfs_up == v)
+            continue;   // (a link that led on from here)
+         else if (!stitch_sw_may_pass(p) && !stitch_sw_may_pass(e)
+                  && !stitch_active(&(p->last))
+                  && !stitch_active(&(e->last)))
+            continue;   // (it may not pass, and says nothing)
+         else if (o->dfs_in != 0)
+            return true;
+
+         o->dfs_in = 1;
+         o->dfs_i = 0;
+         o->dfs_up = v;
+         v = o;
+      }
+   }
+
+   return false;
+}
+
+// The rings of a lot on which something is said no more, or otherwise,
+// are solved from nothing, each by itself (stitch_from_nothing) -- those
+// round which something may go (stitch_ring_round); the nets that wait
+// are set aside meanwhile, and wait again after it, with the nets of
+// those rings that have switches to the rest of the lot (which hear what
+// the ring has come to).  The lot is at rest, or rested before its
+// drivers had their values of this cycle.  False: the run is ended
+static int stitch_ring_cmp(const void *a, const void *b)
+{
+   const rt_stitch_net_t *x = *(rt_stitch_net_t *const *)a;
+   const rt_stitch_net_t *y = *(rt_stitch_net_t *const *)b;
+   return x->ring_idx < y->ring_idx ? -1 : x->ring_idx > y->ring_idx;
+}
+
+static bool stitch_rings_solve(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   if (likely(lot->lot_rdhead == NULL))
+      return true;
+
+   // (the rings that are marked, in the order in which the lot has its
+   // rings -- not in the order in which they came to be marked)
+   int nk = 0;
+   for (const rt_stitch_net_t *k = lot->lot_rdhead; k != NULL;
+        k = k->ring_dnext)
+      nk++;
+
+   LOCAL rt_stitch_net_t **ks = xmalloc_array(nk, sizeof(rt_stitch_net_t *));
+   nk = 0;
+   for (rt_stitch_net_t *k = lot->lot_rdhead, *next; k != NULL; k = next) {
+      next = k->ring_dnext;
+      k->ring_dnext = NULL;
+      ks[nk++] = k;
+   }
+
+   lot->lot_rdhead = NULL;
+   lot->lot_rdhash = 0;
+
+   if (nk > 1)
+      qsort(ks, nk, sizeof(rt_stitch_net_t *), stitch_ring_cmp);
+
+   int nhop = 0;
+   for (rt_stitch_net_t *q; (q = stitch_relax_pop(lot)) != NULL; )
+      stitch_hop_add(q, &nhop);
+
+   bool ok = true;
+   for (int ki = 0; ki < nk; ki++) {
+      // (it stays marked while it is solved: what its own switches say no
+      // more for that is no mark)
+      rt_stitch_net_t *k = ks[ki];
+      if (!ok) {
+         k->ring_dirty = false;
+         continue;
+      }
+      else if (!stitch_ring_round(k)) {
+         if (stitch_trace())
+            fprintf(stderr, "#ST relax lot=%p: nothing may go round the "
+                    "ring of net=%p\n", (void *)lot, (void *)k);
+
+         k->ring_dirty = false;
+         continue;
+      }
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST relax lot=%p: the ring of net=%p from nothing "
+                 "(+%d)\n", (void *)lot, (void *)k, m->iteration);
+
+      // (what the ring comes to say is part of the state of the rounds,
+      // and the rounds in which it is solved are no stretch of theirs)
+      const uint64_t l0 = g_stitch_lhash, x0 = g_stitch_xhash;
+      const uint32_t e0 = g_stitch_epoch;
+
+      ok = stitch_from_nothing(m, lot, k) == 0;
+
+      g_stitch_lhash = l0 ^ x0 ^ g_stitch_xhash;
+      g_stitch_epoch = e0;
+      k->ring_dirty = false;
+
+      for (rt_stitch_net_t *o = k; o != NULL; o = o->ring_next) {
+         if (o->n_sw > o->n_ring)
+            stitch_hop_add(o, &nhop);
+      }
+   }
+
+   for (int i = 0; i < nhop; i++) {
+      g_stitch_hop[i]->hop = false;
+      if (ok)
+         stitch_touch(g_stitch_hop[i]);
+   }
+
+   if (unlikely(!ok)) {
+      while (stitch_relax_pop(lot) != NULL)
+         ;
+   }
+
+   return ok;
+}
+
+static int stitch_rounds(rt_model_t *m, rt_stitch_net_t *lot, bool hold,
+                         bool force)
+{
+   uint64_t tort = 0;
+   int tort_at = -1, power = 1, n = 0;
+   int limit = MAX(m->stop_delta, 1000);
+   bool stretched = false;
+   // (the rings of the lot are seen to as the rounds go -- not where the
+   // lot, or one ring, is being solved from nothing itself, with the
+   // switches as they are; and where it is one ring, the controls of the
+   // lot are left as they wait)
+   const bool rings = !hold && lot->lot_rings != NULL;
+   const bool one_ring = g_stitch_part == 1;
+   // (the lot is at rest: it came to rest when it was last looked at, and
+   // nothing has been said since but by its drivers)
+   bool rest = true;
+
+   g_stitch_lhash = 0;
+   g_stitch_epoch++;
+
+   for (;;) {
+      if (!one_ring)
+         stitch_live_refresh(m, lot, false, hold, rings);
+
+      if (unlikely(rings)) {
+         // (at rest: the rings on which something is said no more; then
+         // the controls that are nets of rings, once more)
+         const bool ok = !(rest || lot->lot_rhead == NULL)
+            || stitch_rings_solve(m, lot);
+
+         if (unlikely(g_stitch_nturned > 0))
+            stitch_live_unturn(lot);
+
+         if (unlikely(!ok))
+            return -1;
+
+         stitch_live_refresh(m, lot, false, false, false);
+         rest = false;
+      }
+
+      rt_stitch_net_t *list = lot->lot_rhead;
+      if (list == NULL)
+         return 0;
+      else if (unlikely(m->force_stop)) {
+         while (stitch_relax_pop(lot) != NULL)
+            ;
+         return -1;
+      }
+
+      uint64_t h = g_stitch_lhash;
+      for (const rt_stitch_net_t *q = list; q != NULL; q = q->relax_next)
+         h ^= stitch_mix((uint64_t)(uintptr_t)q);
+      for (const rt_stitch_net_t *q = lot->lot_chead; q != NULL;
+           q = q->ctl_snext)
+         h ^= stitch_mix((uint64_t)(uintptr_t)q + 1);
+      if (rings)
+         h ^= lot->lot_rdhash;
+
+      if (unlikely(tort_at >= 0 && h == tort)) {
+         if (stitch_trace())
+            fprintf(stderr, "#ST relax lot=%p: round %d is as round %d was\n",
+                    (void *)lot, n, tort_at);
+
+         if (!force || stitch_live_force(m, lot, false) == 0)
+            return 1;
+
+         tort_at = -1;
+         power = 1;
+         g_stitch_epoch++;
+         continue;
+      }
+      else if (tort_at < 0 || n - tort_at == power) {
+         if (tort_at >= 0)
+            power *= 2;
+         tort = h;
+         tort_at = n;
+         g_stitch_epoch++;
+      }
+
+      if (unlikely(++n > limit)) {
+         if (!stretched) {
+            stretched = true;
+            for (const rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next)
+               limit += 4 * o->n_sw;
+         }
+
+         if (n > limit) {
+            stitch_live_runaway(m, lot, n - 1);
+            return -1;
+         }
+      }
+
+      lot->lot_rhead = lot->lot_rtail = NULL;
+
+      g_stitch_sync = true;
+      for (rt_stitch_net_t *net = list, *next; net != NULL; net = next) {
+         next = net->relax_next;
+         net->relax = false;
+         net->relax_next = NULL;
+         stitch_relax_net(m, net);
+      }
+      g_stitch_sync = false;
+
+      for (int i = 0; i < g_stitch_npend; i++) {
+         const stitch_pend_t p = g_stitch_pend[i];
+         const uint64_t hx = stitch_hash_end(p.e, &(p.e->last))
+            ^ stitch_hash_end(p.e, &(p.c));
+         g_stitch_lhash ^= hx;
+         g_stitch_xhash ^= hx;
+         stitch_count(p.on, &(p.e->last), -1);
+         stitch_count(p.on, &(p.c), +1);
+         p.e->last = p.c;
+         p.on->n_events++;
+         if (!g_stitch_quiet)
+            stitch_mark(p.on);
+         stitch_touch(p.on);
+      }
+      g_stitch_npend = 0;
+   }
+}
+
+// A lot is solved from nothing, with its switches as they are: every end
+// of its switches says nothing, and then they pass what the drivers say,
+// in rounds, until nothing changes.  What the ends say can only grow on
+// the way, so there is one such state -- but for a switch that makes less
+// of more.  A gated switch of the behavioral kind that is off, or whose
+// control is uncertain, does (it makes a weak 0 of nothing: sv_tran.vhd),
+// and what it makes of nothing would go round a ring for ever: such a
+// switch says nothing until the others have come to rest, and has its say
+// then.  A switch of the behavioral kind beside switches of the strength
+// kind may do so too (it has two strengths for their eight).  If the
+// rounds go round for that, the nets are looked at one after the other
+// instead, each with what the one before it left: that mostly comes to
+// rest, at a state which may depend on the order in which the nets were
+// declared.  As stitch_rounds: 0 at rest, -1 the run is ended (there was
+// no end to it that way either).
+//
+// `ring`: one ring of the lot is solved so, and nothing else of the lot --
+// the ends of the switches of the ring say nothing, and those switches
+// alone are looked at; what the other switches of the lot say on the nets
+// of the ring stays, as what the drivers say there (stitch_rings_solve)
+static int stitch_from_nothing(rt_model_t *m, rt_stitch_net_t *lot,
+                               rt_stitch_net_t *ring)
+{
+#define STITCH_EACH_OF_PART(o)                                          \
+   for (rt_stitch_net_t *o = ring != NULL ? ring : lot; o != NULL;      \
+        o = ring != NULL ? o->ring_next : o->lot_next)
+
+   const int part = g_stitch_part;
+   g_stitch_part = ring != NULL ? 1 : 0;
+
+   // (how often a net is looked at is counted for this solving, where the
+   // lot is solved many times in a cycle: stitch_relax_runaway)
+   if (lot->lot_live > 0)
+      g_stitch_solve++;
+
+   stitch_relax_reset(lot, ring);
+
+   int r;
+   if (likely(ring != NULL ? !ring->ring_beh : !lot->lot_beh)) {
+      // (switches of the strength kind alone: what the ends say only
+      // grows, and the nets are looked at one after the other -- the same
+      // state in any order, for less)
+      r = stitch_relax_run(m, lot) ? 0 : -1;
+   }
+   else {
+      g_stitch_leaks = 0;
+      g_stitch_defer_leak = true;
+      r = stitch_rounds(m, lot, true, false);
+      g_stitch_defer_leak = false;
+
+      if (r == 0 && g_stitch_leaks > 0) {
+         STITCH_EACH_OF_PART(o)
+            stitch_touch(o);
+         r = stitch_rounds(m, lot, true, false);
+      }
+
+      if (r > 0) {
+         if (stitch_trace())
+            fprintf(stderr, "#ST relax lot=%p: the rounds go round: one net "
+                    "after the other\n", (void *)lot);
+
+         while (stitch_relax_pop(lot) != NULL)
+            ;
+         stitch_relax_reset(lot, ring);
+
+         g_stitch_leaks = 0;
+         g_stitch_defer_leak = true;
+         bool ok = stitch_relax_run(m, lot);
+         g_stitch_defer_leak = false;
+
+         if (ok && g_stitch_leaks > 0) {
+            STITCH_EACH_OF_PART(o)
+               stitch_touch(o);
+            ok = stitch_relax_run(m, lot);
+         }
+
+         r = ok ? 0 : -1;
+      }
+   }
+
+#undef STITCH_EACH_OF_PART
+
+   // (a lot that was solved from nothing: every ring of it was)
+   if (ring == NULL) {
+      for (rt_stitch_net_t *k = lot->lot_rdhead, *next; k != NULL; k = next) {
+         next = k->ring_dnext;
+         k->ring_dirty = false;
+         k->ring_dnext = NULL;
+      }
+
+      lot->lot_rdhead = NULL;
+      lot->lot_rdhash = 0;
+   }
+
+   g_stitch_part = part;
+   return r;
+}
+
+// A lot with controls of its own, with those controls HELD: at what they
+// are, the switches pass until nothing changes (a lot with a ring from
+// nothing); then each control is given what its net has come to; and so
+// on, until no control has another value for it -- which is a state at
+// rest.  Where the rounds go round (stitch_rounds: each control follows
+// its net at once, and two of them may chase each other for ever) this
+// may come to rest: what the lot is made of has its say before any
+// control has another.
+//
+// 1: at rest.  0: no end to it -- the controls came back to values that
+// they had before, or four times the controls and 64 times went by; what
+// waits is left waiting.  -1: the run is ended
+static int stitch_live_held(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   const int cap = 4 * lot->lot_live + 64;
+   uint64_t tort = 0;
+   int tort_at = -1, power = 1;
+
+   if (stitch_trace())
+      fprintf(stderr, "#ST relax lot=%p: the rounds go round: with the "
+              "controls held%s\n", (void *)lot,
+              g_stitch_defer ? ", the unknown ones silent" : "");
+
+   g_stitch_chash = 0;
+
+   for (int i = 0; i < cap && !m->force_stop; i++) {
+      const int r = lot->lot_cyclic ? stitch_from_nothing(m, lot, NULL)
+         : stitch_rounds(m, lot, true, false);
+      if (r != 0)
+         return r < 0 ? -1 : 0;
+
+      stitch_live_refresh(m, lot, true, false, false);
+      if (lot->lot_rhead == NULL)
+         return 1;
+
+      if (tort_at >= 0 && g_stitch_chash == tort)
+         return 0;
+      else if (tort_at < 0 || i - tort_at == power) {
+         if (tort_at >= 0)
+            power *= 2;
+         tort = g_stitch_chash;
+         tort_at = i;
+      }
+   }
+
+   return m->force_stop ? -1 : 0;
+}
+
+// A lot with controls of its own -- a member of one of its nets is the
+// control of a switch of the lot: a switch that a net of its own lot turns
+// on, switches that control each other.  Such a control has no value of
+// this cycle until the lot is written, and the lot cannot be written until
+// its switches have been looked at: the lot is worked out here, with
+// nothing written meanwhile, in rounds (stitch_rounds) -- as the processes
+// of the library would work it out a delta cycle a switch, but for what
+// they do not do:
+//
+//   1. The switches whose control is not known say nothing, while the
+//      rest of the lot comes to rest: what drives the lot has its say
+//      before an unknown has.
+//   2. Then those switches pass what they make of an unknown control, and
+//      the lot comes to rest with that.
+//   3. A lot with a ring in it is then solved from nothing, with its
+//      switches as they have come to be.  (Each ring on which something
+//      was said no more was solved so where the rounds of 1. and 2. came
+//      to rest -- stitch_rounds -- so that nothing is on its way round a
+//      ring after its driver let go, and this finds the lot where it is.
+//      Only a ring that has more than one state at rest -- one with a
+//      switch in it that makes less of more -- may be at another here.)
+//      If a control is another for that, 1. to 3. again.
+//
+// Where the rounds of 1. or 2. have no end -- the lot comes back to a
+// state that it was in: controls that chase each other -- the controls are
+// held while the switches pass (stitch_live_held), which may come to rest
+// where the rounds do not.  If that has no end either: in 1., 2. follows
+// from where the lot is; in 2., the controls that have other values round
+// after round are neither 0 nor 1 -- each is taken for unknown, with a
+// warning, and its switches pass what they make of that.
+//
+// So an unknown does not hold itself up through the controls: in every
+// cycle in which something changes on the lot the switches with unknown
+// controls say nothing first, and what the drivers make of the controls
+// decides.  What the switches pass with their controls known is kept: two
+// switches that hold each other on stay on.
+//
+// Where nets of the lot were made anew (a short was put in or taken out),
+// every end of a switch says on the nets as they are now what it said, or
+// what its switch would have said had the short not been there
+// (stitch_carry_ends, stitch_group): the lot is where it was, and the
+// rounds go on from there, with the drivers and the controls of this
+// cycle -- a switch that holds itself on through a net that was made anew
+// goes on doing so, and a gate that is shut in the cycle in which a short
+// brings it a value does not pass that value.
+//
+// `first`: nets of the lot were made, and its switches have not been
+// looked at yet -- the start of the simulation, with a short in the
+// design.  What the ends say is nothing, and a control of the lot's own
+// that was asked on that would lose the value that its signal has: the
+// switches are looked at once with the controls as they are, and the
+// controls are asked then.
+//
+// A control that was taken for unknown has to show an unknown where the
+// lot has come to rest.  If one shows 0 or 1, every control of the lot's
+// own is taken for unknown.  If one of them shows 0 or 1 even so, or the
+// rounds have no end that a control could be taken for unknown for, the
+// controls are held once more with none taken for unknown; and if that
+// comes to no state at rest, the lot has none that the solver finds, and
+// the run is ended.
+//
+// 1: the lot is at rest.  -1: the run is ended
+static int stitch_live_apply(rt_model_t *m, rt_stitch_net_t *lot, bool first)
+{
+   const bool ring = lot->lot_cyclic;
+   const int many = MAX(m->stop_delta, 1000);
+   // (1: at rest.  0: no state at rest so far.  -1: the run is ended)
+   int done = 0;
+
+   stitch_live_begin(m, lot);
+
+   if (unlikely(first)) {
+      g_stitch_defer = true;
+      if (stitch_trace())
+         fprintf(stderr, "#ST relax lot=%p of %d nets, made and not looked "
+                 "at yet: with its controls as they are (+%d)\n", (void *)lot,
+                 lot->lot_n, m->iteration);
+
+      const int r = ring ? stitch_from_nothing(m, lot, NULL)
+         : stitch_rounds(m, lot, true, false);
+      if (r < 0)
+         done = -1;
+      else if (r == 0)
+         stitch_live_refresh(m, lot, true, false, false);
+   }
+
+   for (int pass = 0; done == 0; pass++) {
+      // 1. The switches whose control is unknown say nothing
+      g_stitch_defer = true;
+      stitch_live_unknown(m, lot);
+      int r = stitch_rounds(m, lot, false, false);
+      if (r > 0)
+         r = stitch_live_held(m, lot) < 0 ? -1 : 0;
+      if (r < 0) {
+         done = -1;
+         break;
+      }
+
+      // 2. ... and then what they make of that
+      g_stitch_defer = false;
+      stitch_live_unknown(m, lot);
+      r = stitch_rounds(m, lot, false, false);
+      if (r > 0) {
+         const int h = stitch_live_held(m, lot);
+         r = h < 0 ? -1 : h > 0 ? 0 : stitch_rounds(m, lot, false, true);
+      }
+
+      // (a control that was taken for unknown has to show an unknown where
+      // the lot rests: if one shows 0 or 1, every control of the lot's own
+      // is taken for unknown; if one does even so, there is no state at
+      // rest this way)
+      if (r == 0 && lot->lot_forced && !stitch_live_settled(lot)) {
+         if (stitch_live_force(m, lot, true) > 0)
+            r = stitch_rounds(m, lot, false, true);
+         if (r == 0 && !stitch_live_settled(lot))
+            r = 1;
+      }
+
+      if (r < 0) {
+         done = -1;
+         break;
+      }
+      else if (r > 0 && !(ring && lot->lot_rhead != NULL))
+         break;   // (no state at rest this way)
+      else if (r == 0 && !ring) {
+         done = 1;
+         break;
+      }
+
+      // 3. A ring: from nothing, with the switches as they have come to be
+      // (also where they go round as they are -- a switch that makes less
+      // of more)
+      while (stitch_relax_pop(lot) != NULL)
+         ;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST relax lot=%p of %d nets with a ring and "
+                 "controls of its own: from nothing, pass %d (+%d)\n",
+                 (void *)lot, lot->lot_n, pass, m->iteration);
+
+      if (stitch_from_nothing(m, lot, NULL) != 0) {
+         done = -1;
+         break;
+      }
+
+      stitch_live_refresh(m, lot, true, false, false);
+      if (lot->lot_rhead == NULL
+          && (!lot->lot_forced || stitch_live_settled(lot)))
+         done = 1;
+      else if (pass > lot->lot_live + 2)
+         break;
+   }
+
+   if (done == 0 && !m->force_stop) {
+      g_stitch_defer = false;
+      stitch_live_begin(m, lot);
+
+      const int h = stitch_live_held(m, lot);
+      if (h > 0)
+         done = 1;
+      else if (h == 0)
+         stitch_live_runaway(m, lot, many);
+   }
+
+   g_stitch_defer = false;
+
+   if (done != 1) {
+      while (stitch_relax_pop(lot) != NULL)
+         ;
+      return -1;
+   }
+
+   return 1;
+}
+
+// Is a control of the lot's own unknown, or taken for unknown?
+static bool stitch_live_any_unknown(const rt_stitch_net_t *lot)
+{
+   for (const rt_stitch_net_t *o = lot->lot_cnets; o != NULL;
+        o = o->ctl_cnext) {
+      for (int i = 0; i < o->nep; i++) {
+         const stitch_ep_t *c = &(o->ep[i]);
+         if (c->ctl_live
+             && (c->ctl_forced || stitch_ctl_uncertain(c->ctl_val)))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+// The switches of a lot with controls of its own are looked at
+// (stitch_live_apply).  What that comes to with a control unknown may not
+// be what it comes to when it is done once more -- the switches with
+// unknown controls say nothing first, and where the lot was before is not
+// where it is now.  So it IS done once more, until the lot is where it
+// was: what the lot is written with is what looking at it again leaves as
+// it is, however many times the kernel comes to the lot in a cycle, and
+// whatever came before.  (A lot with no control unknown is that at once.)
+static void stitch_relax_live(rt_model_t *m, rt_stitch_net_t *lot, bool first)
+{
+   int done = stitch_live_apply(m, lot, first);
+
+   for (int again = 0; done == 1 && again < 4 && !m->force_stop
+           && stitch_live_any_unknown(lot); again++) {
+      g_stitch_xhash = 0;
+      done = stitch_live_apply(m, lot, false);
+      if (g_stitch_xhash == 0)
+         break;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST relax lot=%p: looked at again, another state "
+                 "(%d)\n", (void *)lot, again);
+   }
+
+   if (done != 1)
+      return;
+
+   if (unlikely(lot->lot_forced))
+      stitch_live_warn(m, lot);
+
+   if (unlikely(stitch_check()) && !m->force_stop) {
+      stitch_relax_check(m, lot);
+
+      // (... and looking at the lot once more has to leave it as it is)
+      if (!m->force_stop && stitch_live_any_unknown(lot)) {
+         g_stitch_xhash = 0;
+         done = stitch_live_apply(m, lot, false);
+         if (done == 1 && g_stitch_xhash != 0 && !m->force_stop) {
+            diag_t *d = diag_new(DIAG_FATAL, NULL);
+            diag_printf(d, "net solver check: the switches of the lot of %s, "
+                        "which has controls of its own, come to another "
+                        "state when they are looked at once more",
+                        lot->path != NULL ? lot->path : "a switch");
+            diag_emit(d);
+
+            m->force_stop = true;
+            g_stitch_ran_away = true;
+         }
+      }
+   }
+}
+
+// The switches of a lot are looked at: on each of its nets on which
+// something changed (stitch_touch), each end of such a switch is given what
+// the switch makes of what its other end hears now.  That changes what is
+// said on the net of the end, whose switches are looked at in turn: until
+// nothing changes.  The nets that changed are marked, to be written.
+//
+// This is done where the kernel has come to the lot (stitch_touch), or in
+// the solver's slot: when what the lot is made of has its values of this
+// cycle.
+//
+// A lot with a ring in it is solved from nothing: every end of its
+// switches says nothing, and then they pass what the drivers say -- in
+// rounds (stitch_rounds), so that a ring with a switch in it that makes
+// less of more has one answer, whatever order its nets were declared in,
+// or none.
+//
+// A lot with controls of its own: stitch_relax_live.
+static void stitch_relax_lot(rt_model_t *m, rt_stitch_net_t *lot)
+{
+   if (g_stitch_relaxing != NULL)
+      return;
+   else if (lot->lot_rhead == NULL) {
+      stitch_rlot_done(lot);
+      return;
+   }
+
+   g_stitch_relaxing = lot;
+   g_stitch_relax_run++;
+
+   // Nets of the lot were made (a short, stitch_compose) and its switches
+   // have not been looked at yet -- the start of the simulation: what
+   // their ends say is nothing, and says nothing of what a control of the
+   // lot's own is to be (stitch_live_apply).  From here on they have been
+   // looked at
+   const bool renew = lot->lot_renew, unseen = lot->lot_unseen;
+   if (unlikely(renew || unseen)) {
+      lot->lot_renew = lot->lot_unseen = false;
+      for (rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next) {
+         o->renew = false;
+         for (int i = 0; unseen && i < o->nep; i++)
+            o->ep[i].seen = true;
+      }
+   }
+
+   if (likely(lot->lot_live == 0)) {
+      if (unlikely(lot->lot_cyclic)) {
+         if (stitch_trace())
+            fprintf(stderr, "#ST relax lot=%p of %d nets with a ring: from "
+                    "nothing (+%d)\n", (void *)lot, lot->lot_n, m->iteration);
+
+         if (stitch_from_nothing(m, lot, NULL) > 0)
+            stitch_live_runaway(m, lot, MAX(m->stop_delta, 1000));
+      }
+      else
+         (void)stitch_relax_run(m, lot);
+
+      // (NVC_STITCH_CHECK)
+      if (unlikely(stitch_check()) && !m->force_stop)
+         stitch_relax_check(m, lot);
+   }
+   else
+      stitch_relax_live(m, lot, renew && unseen);
+
+   stitch_rlot_done(lot);
+   g_stitch_relaxing = NULL;
+}
+
+// The switches of every lot that has any to be looked at (the solver's
+// slot; a net that is written outside the kernel's pass over the driving
+// values)
+static void stitch_relax(rt_model_t *m)
+{
+   if (g_stitch_relaxing != NULL)
+      return;
+
+   // (what the solver's watches saw is counted first: a control that has
+   // another value, a pin that says something else -- stitch_drain)
+   if (g_stitchq.count > 0)
+      stitch_drain(m);
+
+   if (unlikely(g_stitch_lots_stale || g_stitch_untied != NULL))
+      stitch_lots(m);
+
+   while (g_stitch_rlots != NULL)
+      stitch_relax_lot(m, g_stitch_rlots);
+}
+
+static rt_stitch_net_t *stitch_lot_find(rt_stitch_net_t *r)
+{
+   while (r->lot != r) {
+      r->lot = r->lot->lot;
+      r = r->lot;
+   }
+   return r;
+}
+
+// Is a nexus the control of a switch of the lot `root`?
+static bool stitch_ctl_of_lot(const rt_nexus_t *n, const rt_stitch_net_t *root)
+{
+   if (g_stitch_ctls == NULL)
+      return false;
+
+   for (const stitch_ep_t *own = ihash_get(g_stitch_ctls, (uintptr_t)n);
+        own != NULL; own = own->sw_ctl_next) {
+      if (own->wire->comp->lot == root)
+         return true;
+   }
+
+   return false;
+}
+
+// A lot comes after the lot of each of its controls: an edge from that lot
+// to this one
+typedef struct {
+   rt_stitch_net_t *from, *to;
+} stitch_edge_t;
+
+// The rings of lots that control each other: lot `a` has a net that is the
+// control of a switch of lot `b` (an edge from a to b, adj[start[a] ..
+// start[a + 1] - 1] the lots that a has edges to), and so on round to a.
+// Each lot is given the number of its ring -- comp, a lot that is in none
+// a number of its own -- and the lots are put in an order (order) in which
+// the lots of one ring are together and every lot comes BEFORE the lots
+// that have an edge to it from outside its ring.  (Strongly connected
+// components, by Tarjan's algorithm without recursion: the lots may be many
+// and in a long row.)
+static void stitch_lot_rings(int nlots, const int *start, const int *adj,
+                             int *comp, int *order)
+{
+   LOCAL int *idx = xmalloc_array(nlots, sizeof(int));
+   LOCAL int *low = xmalloc_array(nlots, sizeof(int));
+   LOCAL int *at = xmalloc_array(nlots, sizeof(int));
+   LOCAL int *open = xmalloc_array(nlots, sizeof(int));
+   LOCAL int *path = xmalloc_array(nlots, sizeof(int));
+   LOCAL bool *is_open = xcalloc_array(nlots, sizeof(bool));
+
+   for (int i = 0; i < nlots; i++)
+      idx[i] = -1;
+
+   int count = 0, nopen = 0, ncomp = 0, nord = 0;
+   for (int s = 0; s < nlots; s++) {
+      if (idx[s] >= 0)
+         continue;
+
+      int npath = 0;
+      path[npath++] = s;
+      idx[s] = low[s] = count++;
+      at[s] = start[s];
+      open[nopen++] = s;
+      is_open[s] = true;
+
+      while (npath > 0) {
+         const int v = path[npath - 1];
+         if (at[v] < start[v + 1]) {
+            const int w = adj[at[v]++];
+            if (idx[w] < 0) {
+               idx[w] = low[w] = count++;
+               at[w] = start[w];
+               open[nopen++] = w;
+               is_open[w] = true;
+               path[npath++] = w;
+            }
+            else if (is_open[w])
+               low[v] = MIN(low[v], idx[w]);
+         }
+         else {
+            npath--;
+            if (npath > 0) {
+               const int p = path[npath - 1];
+               low[p] = MIN(low[p], low[v]);
+            }
+
+            if (low[v] == idx[v]) {
+               int w;
+               do {
+                  w = open[--nopen];
+                  is_open[w] = false;
+                  comp[w] = ncomp;
+                  order[nord++] = w;
+               } while (w != v);
+               ncomp++;
+            }
+         }
+      }
+   }
+
+   assert(nord == nlots);
+}
+
+// The nexuses that stitch_rank_raise moved, with where each was
+typedef struct {
+   rt_nexus_t *nexus;
+   uint8_t     rank;
+} stitch_moved_t;
+
+static stitch_moved_t *g_stitch_moved = NULL;
+static int g_stitch_nmoved = 0, g_stitch_moved_cap = 0;
+
+// A nexus comes no earlier than `rank` in the kernel's order, and what its
+// value goes into after it, and so on.  False if that cannot be had: the
+// way from it leads into the lot `root` that it is to come after (nets
+// that go into each other through ports and their functions), or does not
+// end, or the kernel has no later place.  Each nexus that is moved is noted
+// (g_stitch_moved), for the caller to put back
+static bool stitch_rank_raise(rt_nexus_t *n, int rank, int depth,
+                              const rt_stitch_net_t *root)
+{
+   if (n->rank >= rank)
+      return true;
+   else if (rank > MAX_RANK || depth > 64)
+      return false;
+
+   const stitch_hook_t *h = g_stitch_hooks == NULL
+      ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h != NULL && h->epi >= 0 && h->net->lot == root)
+      return false;
+
+   // (... or to the control of a switch of the lot, which the lot comes
+   // after)
+   if (stitch_ctl_of_lot(n, root))
+      return false;
+
+   if (g_stitch_nmoved == g_stitch_moved_cap) {
+      g_stitch_moved_cap = MAX(64, g_stitch_moved_cap * 2);
+      g_stitch_moved = xrealloc_array(g_stitch_moved, g_stitch_moved_cap,
+                                      sizeof(stitch_moved_t));
+   }
+   g_stitch_moved[g_stitch_nmoved++] = (stitch_moved_t){ n, n->rank };
+
+   n->rank = rank;
+
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      rt_nexus_t *to = o->tag == SOURCE_PORT ? o->u.port.output
+         : o->tag == SOURCE_IMPLICIT ? o->u.pseudo.nexus : NULL;
+      if (to != NULL && to != n
+          && !stitch_rank_raise(to, rank + 1, depth + 1, root))
+         return false;
+   }
+
+   return true;
+}
+
+// The RINGS of a lot that has controls of its own.  The nets of the lot
+// and the links between them -- the switches between two nets are one
+// link, a switch across a short is none -- are a graph.  A link whose two
+// nets are joined by no other way is a bridge; the nets that are left
+// joined when the bridges are taken away, two or more of them, are a ring:
+// each two of its nets are joined by more than one way, and what is on one
+// of them comes round to it.  Each such net is given its ring (the first
+// net of it stands for it and has the others in a list), each end of a
+// switch between two nets of one ring is marked, and the lot has its rings
+// in a list.  (stitch_rounds: a ring on which something is said no more
+// is solved from nothing where the lot is at rest.)
+//
+// (The nets are walked to from each one that was not walked to yet, down
+// one link after the other, and numbered as they are come to; the lowest
+// number that is reached from a net and from below it, without going back
+// up the link that led to the net, says whether that link is a bridge.)
+static void stitch_lot_rings_of(rt_stitch_net_t *lot)
+{
+   LOCAL rt_stitch_net_t **seen =
+      xmalloc_array(lot->lot_n, sizeof(rt_stitch_net_t *));
+   int nseen = 0;
+
+   for (rt_stitch_net_t *o = lot; o != NULL; o = o->lot_next) {
+      o->dfs_in = 0;
+      o->dfs_bridge = false;
+      o->dfs_up = NULL;
+   }
+
+   for (rt_stitch_net_t *s = lot; s != NULL; s = s->lot_next) {
+      if (s->dfs_in != 0 || nseen >= lot->lot_n)
+         continue;
+
+      s->dfs_i = 0;
+      s->dfs_in = s->dfs_low = nseen + 1;
+      seen[nseen++] = s;
+
+      for (rt_stitch_net_t *v = s; v != NULL; ) {
+         if (v->dfs_i < v->nep) {
+            const stitch_ep_t *e = &(v->ep[v->dfs_i++]);
+            if (e->sw_kind == STITCH_SW_NONE)
+               continue;
+
+            rt_stitch_net_t *o = e->sw_wire->comp;
+            if (o == v || o == v->dfs_up || o->lot != lot)
+               continue;   // (across a short; the link that led here)
+            else if (o->dfs_in == 0 && nseen < lot->lot_n) {
+               o->dfs_up = v;
+               o->dfs_i = 0;
+               o->dfs_in = o->dfs_low = nseen + 1;
+               seen[nseen++] = o;
+               v = o;
+            }
+            else if (o->dfs_in != 0)
+               v->dfs_low = MIN(v->dfs_low, o->dfs_in);
+         }
+         else {
+            rt_stitch_net_t *u = v->dfs_up;
+            if (u != NULL) {
+               u->dfs_low = MIN(u->dfs_low, v->dfs_low);
+               v->dfs_bridge = v->dfs_low > u->dfs_in;
+            }
+            v = u;
+         }
+      }
+   }
+
+   // Each net with the first net of its part: that of the net above it,
+   // unless the link to that one is a bridge.  (The nets above come first)
+   for (int i = 0; i < nseen; i++) {
+      rt_stitch_net_t *v = seen[i];
+      v->ring = (v->dfs_up != NULL && !v->dfs_bridge) ? v->dfs_up->ring : v;
+      v->dfs_low = 0;
+   }
+
+   for (int i = 0; i < nseen; i++)
+      seen[i]->ring->dfs_low++;   // (how many nets the part has)
+
+   // A part of one net is no ring
+   for (int i = nseen - 1; i >= 0; i--) {
+      rt_stitch_net_t *v = seen[i], *k = v->ring;
+      if (k->dfs_low < 2)
+         v->ring = NULL;
+      else if (v != k) {
+         v->ring_next = k->ring_next;
+         k->ring_next = v;
+      }
+      else {
+         k->ring_lnext = lot->lot_rings;
+         lot->lot_rings = k;
+      }
+   }
+
+   int nrings = 0;
+   for (rt_stitch_net_t *k = lot->lot_rings; k != NULL; k = k->ring_lnext)
+      k->ring_idx = nrings++;
+
+   // The ends of the switches of each ring.  A ring with a net that was
+   // taken apart, on which something was said that is not said on it any
+   // more -- by a wire that a short joined it to, and which is gone -- is
+   // solved from nothing when the lot is next looked at, if one of its
+   // switches says something: what that wire said may be on its way round
+   // the ring still.  No other ring is marked here: a mark comes with
+   // something that is said no more (stitch_count), and the lot is looked
+   // at in the same cycle, so none is left where the lots are made anew --
+   // a short elsewhere in the design, or one that only joins a wire to a
+   // net of the ring, changes nothing of what the ring comes to
+   for (rt_stitch_net_t *v = lot; v != NULL; v = v->lot_next) {
+      if (v->ring == NULL)
+         continue;
+
+      bool lost = v->lost;
+      for (int i = 0; !lost && v->comp == v && i < v->n_wires; i++)
+         lost = v->wires[i]->lost;
+
+      for (int i = 0; i < v->nep; i++) {
+         stitch_ep_t *e = &(v->ep[i]);
+         if (e->sw_kind == STITCH_SW_NONE)
+            continue;
+
+         const rt_stitch_net_t *o = e->sw_wire->comp;
+         if (o != v && o->ring == v->ring) {
+            e->ring = true;
+            v->n_ring++;
+            if (e->otype != STITCH_L3DS)
+               v->ring->ring_beh = true;
+            if (lost && stitch_active(&(e->last)) && !v->ring->ring_dirty) {
+               v->ring->ring_dirty = true;
+               v->ring->ring_dnext = lot->lot_rdhead;
+               lot->lot_rdhead = v->ring;
+               lot->lot_rdhash ^= stitch_mix((uint64_t)(uintptr_t)v->ring + 2);
+            }
+         }
+      }
+   }
+
+   if (stitch_trace()) {
+      for (const rt_stitch_net_t *k = lot->lot_rings; k != NULL;
+           k = k->ring_lnext)
+         fprintf(stderr, "#ST lot=%p: a ring of %d nets, net=%p the first%s\n",
+                 (void *)lot, k->dfs_low, (void *)k,
+                 k->ring_beh ? ", with a switch of the behavioral kind" : "");
+   }
+}
+
+// The lots are made: of the nets as they are, by the switches that the
+// solver passes values through.  Each net is given its lot; each lot its
+// place in the kernel's order, whether it has a ring in it, the outermost
+// members of its nets (stitch_lot_awaits) and those of its nets that are
+// to be written (stitch_mark)
+static void stitch_lots(rt_model_t *m)
+{
+   g_stitch_lots_stale = false;
+
+   // (the switches have been told: x_stitch_switch)
+   if (g_stitch_ends != NULL) {
+      ihash_free(g_stitch_ends);
+      g_stitch_ends = NULL;
+   }
+
+   // (the nets whose switches are to be looked at: each goes to its lot
+   // when the lots are made, below)
+   rt_stitch_net_t *held = stitch_relax_detach();
+
+#define STITCH_EACH_NET(w, r)                                           \
+   for (rt_stitch_net_t *w = g_stitch_nets, *r; w; w = w->chain)        \
+      if ((r = w->comp) == w || r->wires[0] == w)
+
+   // Every net a lot of its own
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      if (w->comp != w && w->lot_tops != NULL) {
+         free(w->lot_tops);   // (a wire that was a net, and stood for a lot)
+         w->lot_tops = NULL;
+         w->lot_ntops = 0;
+      }
+   }
+
+   STITCH_EACH_NET(w, r) {
+      r->lot = r;
+      r->lot_next = NULL;
+      r->lot_n = 1;
+      r->lot_fnex = r->fnex;
+      r->lot_edges = 0;
+      r->lot_cyclic = false;
+      free(r->lot_tops);
+      r->lot_tops = NULL;
+      r->lot_ntops = 0;
+      r->lot_cur = 0;
+      r->lot_cur_now = UINT64_MAX;
+      r->lot_dhead = NULL;
+      r->lot_dnext = NULL;
+      r->lot_dq = false;
+      r->lot_rhead = r->lot_rtail = NULL;
+      r->lot_rq = false;
+      r->lot_rnext = r->lot_rprev = NULL;
+      r->lot_live = 0;
+      r->lot_beh = false;
+      r->lot_forced = false;
+      r->lot_renew = false;
+      r->lot_unseen = false;
+      r->ring = NULL;
+      r->ring_next = NULL;
+      r->lot_rings = NULL;
+      r->ring_lnext = NULL;
+      r->ring_dirty = false;
+      r->ring_dnext = NULL;
+      r->lot_rdhead = NULL;
+      r->lot_rdhash = 0;
+      r->ring_idx = 0;
+      r->ring_beh = false;
+      r->n_ring = 0;
+      r->hop = false;
+      r->n_ctlm = 0;
+      r->ctl_stale = false;
+      r->ctl_snext = NULL;
+      r->lot_chead = NULL;
+      r->lot_cnets = NULL;
+      r->ctl_cnext = NULL;
+      r->n_sw = 0;
+
+      for (int i = 0; i < r->nep; i++) {
+         r->ep[i].ctl_live = false;
+         r->ep[i].ctl_forced = false;
+         r->ep[i].sw_ctl_net = NULL;
+         r->ep[i].ring = false;
+      }
+   }
+
+   // The nets that the switches join.  (A switch whose two ends are on
+   // one net, across a short, joins nothing.  Switches between the same two
+   // nets are one link: what one of them hears leaves out what the others
+   // say, so that nothing goes round between the two.)
+   static uint64_t mark = 0;
+
+   if (g_stitch_nswitch > 0) {
+      STITCH_EACH_NET(w, r) {
+         const uint64_t mk = ++mark;
+         for (int i = 0; i < r->nep; i++) {
+            const stitch_ep_t *ep = &(r->ep[i]);
+            if (ep->sw_kind == STITCH_SW_NONE)
+               continue;
+
+            r->n_sw++;
+            if (ep->otype != STITCH_L3DS)
+               r->lot_beh = true;
+            if (!ep->seen)
+               r->lot_unseen = true;
+
+            rt_stitch_net_t *o = ep->sw_wire->comp;
+            if (o == r)
+               continue;
+
+            if (o->lot_mark != mk) {
+               o->lot_mark = mk;
+               r->lot_edges++;
+            }
+
+            rt_stitch_net_t *a = stitch_lot_find(r), *b = stitch_lot_find(o);
+            if (a != b)
+               b->lot = a;
+         }
+      }
+
+      STITCH_EACH_NET(w, r) {
+         rt_stitch_net_t *root = stitch_lot_find(r);
+         if (root == r)
+            continue;
+
+         r->lot_next = root->lot_next;
+         root->lot_next = r;
+         root->lot_n++;
+         root->lot_edges += r->lot_edges;
+         root->lot_beh |= r->lot_beh;
+         root->lot_unseen |= r->lot_unseen;
+         if (root->lot_fnex == NULL)
+            root->lot_fnex = r->fnex;
+      }
+
+      STITCH_EACH_NET(w, r)
+         r->lot = stitch_lot_find(r);
+
+      // A lot of n nets is a tree if n - 1 pairs of them are joined (each
+      // was counted from either side); else there is a ring of nets and
+      // switches in it
+      STITCH_EACH_NET(w, r) {
+         if (r->lot == r && r->lot_n > 1)
+            r->lot_cyclic = r->lot_edges > 2 * (r->lot_n - 1);
+      }
+   }
+
+   // The controls.  A control that is a member of a net of the solver's
+   // has its value where the lot of THAT net is written: the lot of the
+   // switch comes after that lot (an edge from that lot to this one), which
+   // may itself come after another.  Lots that control each other -- each
+   // has a net that is the control of a switch of the next, round a ring
+   // -- have no such order: they are ONE lot, looked at and written
+   // together, each control at what its net has while the switches are
+   // looked at (stitch_relax_lot); and so is a lot that has a net of its
+   // own for a control
+   int nedges = 0, max_edges = 0, nlots = 0;
+   STITCH_EACH_NET(w, r) {
+      max_edges += r->n_sw;
+      if (r->lot == r)
+         r->lot_idx = nlots++;
+   }
+
+   LOCAL stitch_edge_t *edges =
+      xmalloc_array(MAX(max_edges, 1), sizeof(stitch_edge_t));
+   STITCH_EACH_NET(w, r) {
+      for (int i = 0; i < r->nep; i++) {
+         stitch_ep_t *ep = &(r->ep[i]);
+         if (ep->sw_kind == STITCH_SW_NONE || ep->sw_ctl == NULL)
+            continue;
+
+         // (its value of this cycle is its driving value, unless it is a
+         // port that has its value from what it is mapped to:
+         // stitch_ctl_value)
+         const stitch_hook_t *ch = g_stitch_hooks == NULL
+            ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)ep->sw_ctl);
+         const bool member = ch != NULL && ch->epi >= 0;
+         ep->sw_ctl_drv = member || !(ep->sw_ctl->flags & NET_F_INOUT);
+         if (member && ch->net->lot != r->lot && nedges < max_edges)
+            edges[nedges++] = (stitch_edge_t){ ch->net->lot, r->lot };
+      }
+   }
+
+   LOCAL rt_stitch_net_t **roots = NULL;
+   LOCAL int *start = NULL;
+   LOCAL int *adj = NULL;
+   LOCAL int *order = NULL;
+   if (nedges > 0) {
+      roots = xmalloc_array(nlots, sizeof(rt_stitch_net_t *));
+      STITCH_EACH_NET(w, r) {
+         if (r->lot == r)
+            roots[r->lot_idx] = r;
+      }
+
+      start = xcalloc_array(nlots + 1, sizeof(int));
+      adj = xmalloc_array(nedges, sizeof(int));
+      order = xmalloc_array(nlots, sizeof(int));
+      LOCAL int *comp = xmalloc_array(nlots, sizeof(int));
+      LOCAL int *fill = xmalloc_array(nlots, sizeof(int));
+
+      for (int i = 0; i < nedges; i++)
+         start[edges[i].from->lot_idx + 1]++;
+      for (int i = 0; i < nlots; i++)
+         start[i + 1] += start[i];
+      memcpy(fill, start, nlots * sizeof(int));
+      for (int i = 0; i < nedges; i++)
+         adj[fill[edges[i].from->lot_idx]++] = edges[i].to->lot_idx;
+
+      stitch_lot_rings(nlots, start, adj, comp, order);
+
+      // The lots of a ring are one lot: the nets of each go to the first
+      for (int k = 0; k < nlots; ) {
+         int e = k + 1;
+         while (e < nlots && comp[order[e]] == comp[order[k]])
+            e++;
+
+         rt_stitch_net_t *a = roots[order[k]];
+         for (int j = k + 1; j < e; j++) {
+            rt_stitch_net_t *b = roots[order[j]], *last = b;
+            for (;;) {
+               last->lot = a;
+               if (last->lot_next == NULL)
+                  break;
+               last = last->lot_next;
+            }
+
+            last->lot_next = a->lot_next;
+            a->lot_next = b;
+            a->lot_n += b->lot_n;
+            a->lot_edges += b->lot_edges;
+            a->lot_cyclic |= b->lot_cyclic;
+            a->lot_beh |= b->lot_beh;
+            a->lot_unseen |= b->lot_unseen;
+            if (a->lot_fnex == NULL)
+               a->lot_fnex = b->lot_fnex;
+
+            if (stitch_trace())
+               fprintf(stderr, "#ST lot=%p and lot=%p control each other: "
+                       "one lot\n", (void *)a, (void *)b);
+         }
+
+         k = e;
+      }
+   }
+
+   // The members that are controls of switches of their own lot: such a
+   // switch goes by what the member is to be while the lot is looked at
+   // (stitch_live_controls), from what the member is now
+   STITCH_EACH_NET(w, r) {
+      for (int i = 0; i < r->nep; i++) {
+         stitch_ep_t *ep = &(r->ep[i]);
+         if (ep->sw_kind == STITCH_SW_NONE || ep->sw_ctl == NULL)
+            continue;
+
+         const stitch_hook_t *ch = g_stitch_hooks == NULL
+            ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)ep->sw_ctl);
+         if (ch == NULL || ch->epi < 0 || ch->net->lot != r->lot)
+            continue;
+
+         stitch_ep_t *c = &(ch->net->ep[ch->epi]);
+         if (c->plug == NULL || !c->writes || c->mnex != ep->sw_ctl)
+            continue;
+
+         ep->sw_ctl_net = ch->net;
+         ep->sw_ctl_epi = ch->epi;
+         if (!c->ctl_live) {
+            rt_nexus_t *cn = c->mnex;
+            c->ctl_live = true;
+            c->ctl_val = *(const uint8_t *)((cn->flags & NET_F_EFFECTIVE)
+                                            ? nexus_driving(cn)
+                                            : nexus_effective(cn));
+            if (ch->net->n_ctlm++ == 0) {
+               ch->net->ctl_cnext = r->lot->lot_cnets;
+               r->lot->lot_cnets = ch->net;
+            }
+            r->lot->lot_live++;
+         }
+      }
+   }
+
+   // The rings of each lot that has controls of its own and a ring in it
+   // (stitch_rounds)
+   STITCH_EACH_NET(w, r) {
+      if (r->lot == r && r->lot_cyclic && r->lot_live > 0)
+         stitch_lot_rings_of(r);
+   }
+
+   // The lots in the kernel's order.  A lot is where the highest member of
+   // any of its nets is -- a net of several wires likewise -- and after the
+   // controls of its switches: a switch that is turned on passes what it
+   // hears in the same cycle, and the lot is written once.  It is after
+   // the lots of its controls (above).  A member that
+   // is lower has its value there, from the solver, and not where the
+   // kernel came to it: so what its value goes into (a signal above a port
+   // with a function) is put after the lot, lest it be calculated with the
+   // value that the member had the cycle before, and again.  That may
+   // move a member of another lot: until nothing moves.  If that has no
+   // end -- nets that go into each other through ports and their
+   // functions -- everything is put back where it was: such nets have no
+   // order, and what is above them is calculated twice (stitch_flush_ranked)
+   g_stitch_nmoved = 0;
+
+   for (int pass = 0; ; pass++) {
+      const bool give_up = pass == 8;
+      if (give_up) {
+         if (stitch_trace())
+            fprintf(stderr, "#ST rank: no end to it, %d nexuses put back\n",
+                    g_stitch_nmoved);
+         while (g_stitch_nmoved > 0) {
+            const stitch_moved_t *b = &(g_stitch_moved[--g_stitch_nmoved]);
+            b->nexus->rank = b->rank;
+         }
+      }
+
+      STITCH_EACH_NET(w, r) {
+         int rank = 0, ctl = 0;
+         for (int i = 0; i < r->nep; i++) {
+            stitch_ep_t *ep = &(r->ep[i]);
+            if (ep->is_member) {
+               if (ep->mnex != NULL)
+                  rank = MAX(rank, ep->mnex->rank);
+            }
+            else if (ep->sw_kind != STITCH_SW_NONE && ep->sw_ctl != NULL)
+               ctl = MAX(ctl, nexus_rank(ep->sw_ctl) + 1);
+         }
+
+         r->own_rank = rank;
+         r->tmp_rank = MIN(MAX(rank, ctl), MAX_RANK);
+      }
+
+      STITCH_EACH_NET(w, r)
+         r->lot_rank = r->tmp_rank;
+
+      STITCH_EACH_NET(w, r) {
+         if (r->lot != r)
+            r->lot->lot_rank = MAX(r->lot->lot_rank, r->tmp_rank);
+      }
+
+      // (... and after the lots of its controls: each lot gives its place
+      // to those that it has an edge to, the lots taken so that every lot
+      // has its place before it gives it -- stitch_lot_rings.  The kernel
+      // has no more than MAX_RANK places: lots beyond that are where the
+      // lots of their controls are, and are looked at again when a control
+      // has another value -- stitch_ctl_touch)
+      for (int k = nlots - 1; nedges > 0 && k >= 0; k--) {
+         const int u = order[k];
+         const rt_stitch_net_t *a = roots[u]->lot;
+         for (int j = start[u]; j < start[u + 1]; j++) {
+            rt_stitch_net_t *b = roots[adj[j]]->lot;
+            if (b != a)
+               b->lot_rank = MAX(b->lot_rank, MIN(a->lot_rank + 1, MAX_RANK));
+         }
+      }
+
+      if (give_up)
+         break;
+
+      bool moved = false;
+      STITCH_EACH_NET(w, r) {
+         rt_stitch_net_t *root = r->lot;
+         if (root->lot_n == 1 && r->ntops < 2)
+            continue;   // (written where the kernel comes to its one wire)
+
+         const int at = root->lot_rank;
+         for (int i = 0; i < r->nep; i++) {
+            const stitch_ep_t *ep = &(r->ep[i]);
+            if (!ep->is_member || ep->mnex == NULL || ep->mnex->rank >= at)
+               continue;
+
+            for (rt_source_t *o = ep->mnex->outputs; o; o = o->chain_output) {
+               rt_nexus_t *to = o->tag == SOURCE_PORT ? o->u.port.output
+                  : o->tag == SOURCE_IMPLICIT ? o->u.pseudo.nexus : NULL;
+               if (to == NULL || to->rank > at)
+                  continue;
+
+               // (not a member of a net of this lot -- the solver gives it
+               // its value -- nor the control of a switch of it: a switch
+               // that a net of its own lot turns on is looked at again)
+               const stitch_hook_t *h = g_stitch_hooks == NULL
+                  ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)to);
+               if (h != NULL && h->epi >= 0 && h->net->lot == root)
+                  continue;
+
+               if (stitch_ctl_of_lot(to, root))
+                  continue;
+
+               // (all of what follows from it, or nothing)
+               const int was = to->rank;
+               const int undo = g_stitch_nmoved;
+               if (stitch_rank_raise(to, at + 1, 0, root))
+                  moved = true;
+               else {
+                  while (g_stitch_nmoved > undo) {
+                     const stitch_moved_t *b =
+                        &(g_stitch_moved[--g_stitch_nmoved]);
+                     b->nexus->rank = b->rank;
+                  }
+               }
+
+               if (stitch_trace())
+                  fprintf(stderr, "#ST rank: what member %d of net=%p goes "
+                          "into, from %d to after the lot at %d: %d\n", i,
+                          (void *)r, was, at, (int)to->rank);
+            }
+         }
+      }
+
+      if (!moved)
+         break;
+   }
+
+   STITCH_EACH_NET(w, r) {
+      rt_stitch_net_t *root = r->lot;
+
+      // The net's own nexus is where its lot is
+      if (r->fnex != NULL)
+         r->fnex->rank = root->lot_rank;
+
+      if (root != r || r->lot_n == 1)
+         continue;
+
+      int max = 0;
+      for (const rt_stitch_net_t *o = r; o != NULL; o = o->lot_next)
+         max += MAX(o->n_wires, 1);
+
+      r->lot_tops = xmalloc_array(max, sizeof(rt_nexus_t *));
+      for (const rt_stitch_net_t *o = r; o != NULL; o = o->lot_next) {
+         for (int i = 0; i < MAX(o->n_wires, 1); i++) {
+            const rt_stitch_net_t *ow = o->n_wires == 0 ? o : o->wires[i];
+            if (ow->root < 0)
+               continue;
+
+            rt_nexus_t *n = o->ep[(o == ow ? 0 : ow->at) + ow->root].mnex;
+            if (n != NULL)
+               r->lot_tops[r->lot_ntops++] = n;
+         }
+      }
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST lot=%p: %d nets, %d links%s, rank %d, %d "
+                 "outermost members, %d controls of its own\n", (void *)r,
+                 r->lot_n, r->lot_edges / 2,
+                 r->lot_cyclic ? " (a ring)" : "", r->lot_rank,
+                 r->lot_ntops, r->lot_live);
+   }
+
+   // (the lots with nets that were made anew: stitch_relax_lot)
+   STITCH_EACH_NET(w, r) {
+      if (r->renew && r->lot != NULL)
+         r->lot->lot_renew = true;
+   }
+
+#undef STITCH_EACH_NET
+
+   // The nets that are to be written, each with its lot
+   for (int i = 0; i < g_stitch_ndirty; i++) {
+      rt_stitch_net_t *net = g_stitch_dirty[i];
+      if (net->dirty && net->lot != NULL && net->lot->lot_n > 1
+          && !net->lot_dq) {
+         net->lot_dq = true;
+         net->lot_dnext = net->lot->lot_dhead;
+         net->lot->lot_dhead = net;
+      }
+   }
+
+   // ... and those whose switches are to be looked at
+   for (rt_stitch_net_t *q = held, *next; q != NULL; q = next) {
+      next = q->relax_next;
+      q->relax = false;
+      q->relax_next = NULL;
+      stitch_touch(q);
+   }
+
+   // The places in the kernel's order are not what they were: a nexus that
+   // waits in the kernel's heap waits at the place that it had
+   // (update_phase)
+   g_stitch_rekey = true;
+}
+
+// The nets are about to be made anew (stitch_compose), and what every end
+// last said goes with it.  Two kinds of ends of the solver's switches say
+// LESS on a net than their switch passes, for what else is on the net: an
+// end of a switch whose other end is on the same net (across a short: it
+// says nothing), and the ends of switches between the same two nets (each
+// says what its switch makes of the other net WITHOUT what the group says
+// there, so that nothing goes round between the two).  When a short goes
+// and such a net is taken apart -- the two ends of the switch on two nets
+// now, the switches of the group between different pairs of nets -- each
+// part would be left without what reached it through such a switch: a
+// wire would show its own drivers alone until its switches have been
+// looked at, and a control of the lot's own, which is asked before that
+// (stitch_rounds), would turn its switch over for nothing.
+//
+// So such an end is given what its switch WOULD HAVE SAID HAD THE SHORT
+// NOT BEEN THERE, of the nets as they were:
+//
+//  - an end of a switch across the short: what the switch makes of what
+//    was said on the OTHER part of the net -- by the wires that the
+//    switch's other end is with from here on -- and not of the part that
+//    the end itself is on.  (Of the whole net it would be given what its
+//    own wire's driver said, among the rest: the wire would keep that
+//    driver's old value for a round in the cycle in which the driver lets
+//    go, and a gate that it turns on would pass for that long.)
+//
+//  - the ends of a group that is taken apart, on BOTH nets.  First the
+//    end on the other net: what its switch makes of the part of this net
+//    that the switch is on from here on, without the ends that are in a
+//    group with it still (what it said was made of ALL of this net).
+//    Then the end on this net: what its switch makes of the other net,
+//    without the ends that are in a group with it still -- the others as
+//    they have just been given, and not as they were: what they said
+//    there would bring the end's own wire what that wire's driver said.
+//
+// Each part of the net is then at what it would be at, until the switches
+// are looked at with the drivers and the controls of this cycle.  (In a
+// lot with no control of its own it makes no difference: every end says
+// what its switch makes of what it hears when it has been looked at,
+// whatever it said before.)
+//
+// And one kind of end says MORE than is to go with it: an end of a switch
+// whose control is a net of its own lot and not known says what the
+// switch makes of that unknown.  On a net that is made anew it says
+// nothing: an unknown that held itself up on one net is not carried to
+// another by a short -- when the lot is looked at such a switch says
+// nothing first in any case, and what the drivers make of its control
+// decides (stitch_live_apply).
+//
+// The wires of a net that is taken apart are told as well whether
+// something that was said on the net is not said on their part of it any
+// more (`lost`): what a wire that is gone said may be on its way round a
+// ring still (stitch_lot_rings_of).
+//
+// This is done for the nets of several wires whose wires are of more than
+// one class now (`cls`, as stitch_compose has made them), before the nets
+// are taken apart.
+
+// What is said on the part of a net whose wires are of one class, by its
+// ends but one -- and but those of that one's group that are in a group
+// with it still (their switches' other ends go to one class of wires)
+static stitch_ctr_t stitch_part_view(rt_stitch_net_t *net,
+                                     rt_stitch_net_t *part, stitch_ep_t *x)
+{
+   stitch_scnt_t cnt[32];
+   memset(cnt, 0, sizeof(cnt));
+   int pwr = 0;
+
+   rt_stitch_net_t *xo = x->sw_kind != STITCH_SW_NONE
+      ? stitch_cls(x->sw_wire) : NULL;
+
+   for (int j = 0; j < net->nep; j++) {
+      stitch_ep_t *o = &(net->ep[j]);
+      if (o == x || stitch_cls(o->wire) != part)
+         continue;
+      else if (x->group >= 0 && o->group == x->group
+               && o->sw_kind != STITCH_SW_NONE
+               && stitch_cls(o->sw_wire) == xo)
+         continue;
+
+      stitch_count_into(cnt, &pwr, &(o->last), +1);
+   }
+
+   return stitch_resolve_counts(cnt, pwr, NULL);
+}
+
+// (The ends that are given anew are worked out together: each says nothing
+// at first, and then what its switch makes of what its other end hears on
+// its part, the others as they have come to be, until none is another.
+// A wire that had its value through two such switches in a row has it
+// still, and nothing holds itself up among them.)
+static void stitch_carry_ends(void)
+{
+   typedef struct {
+      stitch_ep_t     *to;     // The end that is given what it is to say:
+      stitch_ep_t     *at;     // what its switch makes of what this end,
+      rt_stitch_net_t *net;    // its other one, hears on this net as it
+      rt_stitch_net_t *part;   // was -- on the wires of this class.  (No
+                               // end: it says nothing)
+      rt_stitch_net_t *on;     // The net of `to`, where that net stays
+      stitch_ctr_t     was;    // What it said
+      uint8_t          ctl;
+   } stitch_carry_t;
+
+   stitch_carry_t *todo = NULL;
+   int ntodo = 0, cap = 0;
+
+   const stitch_ctr_t none = { 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+
+#define STITCH_CARRY(t, a, n, p, o, k) do {                              \
+      if (!(t)->carried) {                                               \
+         if (ntodo == cap) {                                             \
+            cap = MAX(16, cap * 2);                                      \
+            todo = xrealloc_array(todo, cap, sizeof(stitch_carry_t));    \
+         }                                                               \
+         (t)->carried = true;                                            \
+         todo[ntodo++] =                                                 \
+            (stitch_carry_t){ (t), (a), (n), (p), (o), (t)->last, (k) }; \
+      }                                                                  \
+   } while (0)
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *c = w->comp;
+
+      // The nets that are made anew: one of several wires whose wires are
+      // not those of one class now -- is it taken apart, or only put
+      // together with more? -- and a wire by itself that goes into a net
+      // of several
+      bool apart = false;
+      if (c == w) {
+         if (w->n_sw == 0 || stitch_cls(w)->cls_n < 2)
+            continue;
+      }
+      else if (c->stays || c->wires[0] != w || c->n_sw == 0)
+         continue;
+      else {
+         const rt_stitch_net_t *first = stitch_cls(w);
+         for (int i = 1; !apart && i < c->n_wires; i++)
+            apart = stitch_cls(c->wires[i]) != first;
+      }
+
+      // (what is said on the net, part by part: is something of it not on
+      // a wire's part from here on?)
+      if (apart) {
+         int total = 0;
+         for (int i = 0; i < c->nep; i++) {
+            if (stitch_active(&(c->ep[i].last))) {
+               stitch_cls(c->ep[i].wire)->cls_act++;
+               total++;
+            }
+         }
+
+         for (int i = 0; i < c->n_wires; i++)
+            c->wires[i]->lost = stitch_cls(c->wires[i])->cls_act < total;
+
+         for (int i = 0; i < c->n_wires; i++)
+            stitch_cls(c->wires[i])->cls_act = 0;
+      }
+
+      for (int i = 0; i < c->nep; i++) {
+         stitch_ep_t *e = &(c->ep[i]);
+         if (e->sw_kind == STITCH_SW_NONE)
+            continue;
+
+         // An end of a switch whose control is a net of its own lot and
+         // not known says nothing on a net that is made anew: what the
+         // switch made of that unknown is not carried to another net.
+         // (When the lot is looked at such a switch says nothing first
+         // in any case: stitch_live_apply.  One whose control was taken
+         // for unknown keeps what it says)
+         bool unknown = false;
+         if (e->sw_ctl_net != NULL) {
+            const stitch_ep_t *k = &(e->sw_ctl_net->ep[e->sw_ctl_epi]);
+            unknown = k->ctl_live && !k->ctl_forced
+               && stitch_ctl_uncertain(k->ctl_val);
+         }
+
+         if (unknown) {
+            if (stitch_active(&(e->last)))
+               STITCH_CARRY(e, NULL, NULL, NULL, NULL, 0);
+            continue;
+         }
+         else if (!apart)
+            continue;
+
+         // Is the other end of its switch, or an end of its group, on a
+         // wire that goes to another net than its own?
+         rt_stitch_net_t *mine = stitch_cls(e->wire);
+         bool lost = false;
+         if (e->across)
+            lost = stitch_cls(e->sw_wire) != mine;
+         else if (e->group >= 0) {
+            for (int j = e->gnext, k = 0; j != i && !lost && k < c->nep;
+                 j = c->ep[j].gnext, k++)
+               lost = stitch_cls(c->ep[j].wire) != mine;
+         }
+
+         if (!lost)
+            continue;
+
+         rt_stitch_net_t *on;
+         stitch_ep_t *p = stitch_peer(e, &on);
+         const uint8_t ctl = p->sw_ctl == NULL ? 0 : stitch_ctl_value(p);
+
+         if (e->across)
+            STITCH_CARRY(e, p, c, stitch_cls(p->wire), NULL, ctl);
+         else {
+            // (the end on the other net, of this net's part; then this
+            // one, of the other net)
+            STITCH_CARRY(p, e, c, mine, on->stays ? on : NULL, ctl);
+            STITCH_CARRY(e, p, on, stitch_cls(p->wire), NULL, ctl);
+         }
+      }
+   }
+
+#undef STITCH_CARRY
+
+   for (int i = 0; i < ntodo; i++)
+      todo[i].to->last = none;
+
+   bool changed = true;
+   for (int pass = 0; changed && pass < ntodo + 2; pass++) {
+      changed = false;
+      for (int i = 0; i < ntodo; i++) {
+         const stitch_carry_t *t = &(todo[i]);
+         if (t->at == NULL)
+            continue;
+
+         const stitch_ctr_t v = stitch_part_view(t->net, t->part, t->at);
+         const stitch_ctr_t say =
+            stitch_pass(t->at->sw_kind, t->at->otype, t->ctl, &v);
+         if (say.val != t->to->last.val || say.str != t->to->last.str
+             || say.flags != t->to->last.flags) {
+            t->to->last = say;
+            changed = true;
+         }
+      }
+   }
+
+   // (each was made of the nets as they were.  The nets that are taken
+   // apart are counted anew where they are made -- stitch_runtime; on a
+   // net that stays, what an end says is counted here)
+   for (int i = 0; i < ntodo; i++) {
+      stitch_carry_t *t = &(todo[i]);
+      t->to->carried = false;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST carry ep=%p%s (%u,%u,%u)->(%u,%u,%u)\n",
+                 (void *)t->to, t->on != NULL ? " (its net stays)" : "",
+                 t->was.val, t->was.str, t->was.flags, t->to->last.val,
+                 t->to->last.str, t->to->last.flags);
+
+      if (t->on != NULL) {
+         stitch_count(t->on, &(t->was), -1);
+         stitch_count(t->on, &(t->to->last), +1);
+      }
+   }
+
+   free(todo);
+}
+
+// The solver's nets are made anew of the wires and the shorts between them
+// (x_stitch_short, g_stitch_stale), in the update phase before the kernel
+// calculates the driving values: the wires of each class that the shorts
+// join are one net.  A net whose wires are those of one class stays as it
+// is; the others are taken apart, and the wires put together as the shorts
+// have them now.
+//
+// What every end last said goes with it.  A member says what its sources
+// say, which is the same on any net; an end of a switch that its process
+// passes values through says what the process last gave it; and the ends of
+// the switches that the solver passes values through are looked at
+// (stitch_relax_lot) on every net that was made or whose groups changed, before
+// any of the nets is written.  So a net that is put together has the value
+// of all that is on it in the cycle in which the short is there, and one
+// that is taken apart the values of its parts.
+static void stitch_compose(rt_model_t *m)
+{
+   g_stitch_stale = false;
+
+   int nwires = 0;
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      w->cls = w;
+      w->cls_n = 0;
+      w->cls_nep = 0;
+      w->cls_act = 0;
+      w->cls_comp = NULL;
+      w->lost = false;
+      nwires++;
+   }
+   if (nwires == 0)
+      return;
+
+   // The lots are made anew when the nets are (below), and no net is told
+   // of its lot until then (stitch_mark).  The nets whose switches were to
+   // be looked at are, if they stay
+   g_stitch_lots_stale = true;
+   for (rt_stitch_net_t *q = stitch_relax_detach(), *next; q != NULL;
+        q = next) {
+      next = q->relax_next;
+      q->relax = false;
+      q->relax_next = NULL;
+      q->requeue = true;
+   }
+
+   // What the pins of a wire say that was registered since (it is a net of
+   // its own until here).  What its members say is counted where the kernel
+   // comes to them (below)
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      for (int i = 0; w->late && i < w->nep; i++) {
+         if (!w->ep[i].is_member)
+            w->ep[i].last = stitch_classify(w, &(w->ep[i]));
+      }
+   }
+
+   // The wires that the shorts join, class by class
+   for (unsigned i = 0; i < g_stitch_shorts_cap; i++) {
+      if (g_stitch_shorts[i].n == 0)
+         continue;
+
+      rt_stitch_net_t *ra = stitch_cls(g_stitch_shorts[i].a);
+      rt_stitch_net_t *rb = stitch_cls(g_stitch_shorts[i].b);
+      if (ra != rb)
+         rb->cls = ra;
+   }
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *r = stitch_cls(w);
+      r->cls_n++;
+      r->cls_nep += w->nep;
+   }
+
+   // A net stays if its wires are the wires of one class
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *c = w->comp, *r = stitch_cls(w);
+      if (c == w)
+         w->stays = r->cls_n == 1;
+      else if (c->wires[0] == w) {
+         c->stays = r->cls_n == c->n_wires;
+         for (int i = 1; c->stays && i < c->n_wires; i++)
+            c->stays = stitch_cls(c->wires[i]) == r;
+         if (c->stays)
+            r->cls_comp = c;
+      }
+   }
+
+   // What the ends of the solver's switches say goes with them (below); an
+   // end that says less than its switch passes, because of the net that it
+   // is on, and that is not on such a net from here on, says what the
+   // switch passes
+   stitch_carry_ends();
+
+   // (a net that is no more is not to be written)
+   int kept = 0;
+   for (int i = 0; i < g_stitch_ndirty; i++) {
+      rt_stitch_net_t *net = g_stitch_dirty[i];
+      if (net->stays)
+         g_stitch_dirty[kept++] = net;
+      else
+         net->dirty = false;
+   }
+   g_stitch_ndirty = kept;
+
+   // The nets of several wires that do not stay are taken apart: what
+   // their ends last said, and what is due on them, goes back to the wires
+   LOCAL rt_stitch_net_t **old = xmalloc_array(nwires, sizeof(*old));
+   int nold = 0;
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *c = w->comp;
+      if (c == w || c->stays)
+         continue;
+
+      memcpy(w->ep, &(c->ep[w->at]), w->nep * sizeof(stitch_ep_t));
+      w->flush_now = c->flush_now;
+      w->flush_delta = c->flush_delta;
+      if (c->wires[0] == w) {
+         w->n_events += c->n_events;
+         old[nold++] = c;
+      }
+   }
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      if (w->comp == w)
+         w->fresh = w->late;   // (counted anew: stitch_runtime)
+      else if (!w->comp->stays) {
+         w->comp = w;
+         w->at = 0;
+         w->dirty = false;
+         w->fresh = true;
+      }
+   }
+
+   // The wires that the shorts join now are put together
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *r = stitch_cls(w);
+      if (r->cls_n < 2)
+         continue;
+
+      rt_stitch_net_t *c = r->cls_comp;
+      if (c != NULL && c->stays)
+         continue;   // (the class has its net)
+
+      if (c == NULL) {
+         c = xcalloc_flex(sizeof(rt_stitch_net_t), r->cls_nep,
+                          sizeof(stitch_ep_t));
+         c->wires = xmalloc_array(r->cls_n, sizeof(rt_stitch_net_t *));
+         c->comp = c;
+         c->cls = c;
+         c->id = -1;
+         c->flush_now = UINT64_MAX;
+         c->fresh = true;
+         r->cls_comp = c;
+
+         // (two members of one net may be what a port and its actual are:
+         // mx_port_driven asks)
+         if (g_stitch_multi == 0)
+            g_stitch_multi = 1;
+      }
+
+      // The net is known by its first wire, and has its place in the
+      // kernel's order by the nexus of the first that has one
+      if (c->n_wires == 0)
+         c->path = w->path;
+      if (c->fnex == NULL)
+         c->fnex = w->fnex;
+
+      w->at = c->nep;
+      memcpy(&(c->ep[c->nep]), w->ep, w->nep * sizeof(stitch_ep_t));
+      c->nep += w->nep;
+      c->wires[c->n_wires++] = w;
+      w->comp = c;
+      w->dirty = false;
+      w->fresh = false;
+      w->late = false;
+
+      // (written in this cycle already: stitch_flush_ranked)
+      if (w->flush_now == m->now && w->flush_delta == m->iteration) {
+         c->flush_now = w->flush_now;
+         c->flush_delta = w->flush_delta;
+      }
+   }
+
+   // Every net that was made here, as the kernel has it from here on
+   int max_nep = 1;
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *r = w->comp;
+      if (r != w && r->wires[0] != w)
+         continue;
+
+      max_nep = MAX(max_nep, r->nep);
+      if (r->fresh)
+         stitch_runtime(r);
+   }
+
+   // The groups of switches, of every net: by the nets as they are now
+   LOCAL stitch_gkey_t *keys = xmalloc_array(max_nep, sizeof(stitch_gkey_t));
+   LOCAL int32_t *next = xmalloc_array(max_nep, sizeof(int32_t));
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *r = w->comp;
+      if (r != w && r->wires[0] != w)
+         continue;
+
+      const bool regrouped = stitch_group(r, true, keys, next);
+      if (!r->fresh && !regrouped && !r->late)
+         continue;
+
+      if (stitch_trace()) {
+         fprintf(stderr, "#ST net=%p %s: %d wire(s), %d end(s)%s%s (+%d), "
+                 "rank %d, members", (void *)r, r->path ? r->path : "?",
+                 MAX(r->n_wires, 1), r->nep, r->fresh ? ", made" : "",
+                 regrouped ? ", groups changed" : "", m->iteration,
+                 r->fnex != NULL ? (int)r->fnex->rank : -1);
+         for (int i = 0; i < r->nep; i++) {
+            if (r->ep[i].is_member && r->ep[i].mnex != NULL)
+               fprintf(stderr, " %d%s:%d", i, r->ep[i].top ? "t" : "",
+                       (int)r->ep[i].mnex->rank);
+         }
+         fprintf(stderr, "\n");
+      }
+
+      // What a member says depends on what else is in its net (a port whose
+      // actual is in the same net is no source of it), and a member of a
+      // wire that was registered since has not been counted at all: the
+      // kernel is sent to every member of a net that was made, and counts
+      // it there, when its sources have their values of this cycle
+      // (stitch_hook_update_driving)
+      const bool made = r->fresh || r->late;
+      r->fresh = r->late = false;
+      r->regrouped = true;
+      r->renew = true;
+      stitch_mark(r);
+
+      for (int i = 0; made && i < r->nep; i++) {
+         if (r->ep[i].is_member && r->ep[i].mnex != NULL)
+            defer_driving_update(m, r->ep[i].mnex);
+      }
+   }
+
+   for (int i = 0; i < nold; i++) {
+      free(old[i]->wires);
+      free(old[i]->lot_tops);
+      free(old[i]);
+   }
+
+   // The lots, of the nets as they are now; and the switches that the
+   // solver passes values through are looked at, on every net that was
+   // made or whose groups changed, and on the nets that those switches go
+   // to (what their ends say there was made of the nets as they were)
+   stitch_lots(m);
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      rt_stitch_net_t *r = w->comp;
+      if (r != w) {
+         w->requeue = w->regrouped = false;   // (a wire that is part of a net)
+         if (r->wires[0] != w)
+            continue;
+      }
+
+      if (!r->requeue && !r->regrouped)
+         continue;
+
+      const bool regrouped = r->regrouped;
+      r->requeue = r->regrouped = false;
+      stitch_touch(r);
+
+      for (int i = 0; regrouped && r->n_sw > 0 && i < r->nep; i++) {
+         if (r->ep[i].sw_kind != STITCH_SW_NONE)
+            stitch_touch(r->ep[i].sw_wire->comp);
+      }
+   }
+
+   // (the lots have been made: what a wire lost is of this time only)
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain)
+      w->lost = false;
+}
+
+// The ends by their 'driver signals, while the switches are told
+// (x_stitch_switch): each as its wire was registered with it
+static stitch_ep_t *stitch_end_by_driver(const rt_signal_t *s)
+{
+   if (g_stitch_ends == NULL) {
+      g_stitch_ends = ihash_new(1024);
+      for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+         for (int i = 0; i < w->nep; i++) {
+            if (!w->ep[i].is_member && w->ep[i].drv[0] != NULL)
+               ihash_put(g_stitch_ends, (uintptr_t)w->ep[i].drv[0],
+                         &(w->ep[i]));
+         }
+      }
+   }
+
+   return ihash_get(g_stitch_ends, (uintptr_t)s);
+}
+
+// Does a nexus wake this (a process that waits on it)?
+static bool stitch_wakes(const rt_nexus_t *n, const rt_wakeable_t *obj)
+{
+   if (n->pending == NULL)
+      return false;
+   else if (pointer_tag(n->pending) == 1)
+      return untag_pointer(n->pending, rt_wakeable_t) == obj;
+
+   const rt_pending_t *p = untag_pointer(n->pending, rt_pending_t);
+   for (int i = 0; i < p->count; i++) {
+      if (untag_pointer(p->wake[i], rt_wakeable_t) == obj)
+         return true;
+   }
+
+   return false;
+}
+
+// The scalar that is the control of a gated switch.  `cs` is the signal of
+// the switch's port CTRL: one scalar -- or, where nvc made the port a name
+// of what it is mapped to (a port of mode in that is mapped to a name),
+// all of that signal.  The control is then the one scalar of it that the
+// switch's process waits on; `inst` is the scope of the switch
+static rt_nexus_t *stitch_ctl_scalar(rt_signal_t *cs, rt_scope_t *inst)
+{
+   if (cs->n_nexus == 1 && cs->nexus.width == 1)
+      return cs->nexus.size == 1 ? &(cs->nexus) : NULL;
+   else if (inst == NULL || inst->procs.count != 1)
+      return NULL;
+
+   const rt_wakeable_t *proc = &(inst->procs.items[0]->wakeable);
+
+   rt_nexus_t *found = NULL, *n = &(cs->nexus);
+   for (unsigned i = 0; i < cs->n_nexus && n != NULL; i++, n = n->chain) {
+      if (!stitch_wakes(n, proc))
+         continue;
+      else if (found != NULL || n->width != 1 || n->size != 1)
+         return NULL;   // (more than one scalar: no control as we know it)
+
+      found = n;
+   }
+
+   return found;
+}
+
+// ... and where that scalar has its value from.  A port of mode in or inout
+// that has a value of its own has, for its effective value, that of what it
+// is mapped to (calculate_effective_value), and so on outwards: the control
+// is the outermost of them, whose value of the cycle is its driving value,
+// there where the kernel calculates it (stitch_ctl_value) -- a port would
+// have it only when all the driving values are calculated, after the lot
+// of its switch was written.  (Not past a function in a port map: such a
+// port is the control itself.)
+static rt_nexus_t *stitch_ctl_nexus(rt_signal_t *cs, rt_scope_t *inst)
+{
+   rt_nexus_t *n = stitch_ctl_scalar(cs, inst);
+
+   for (int depth = 0; n != NULL && (n->flags & NET_F_INOUT) && depth < 256;
+        depth++) {
+      rt_nexus_t *up = NULL;
+      for (rt_source_t *o = n->outputs; o != NULL; o = o->chain_output) {
+         if (o->tag != SOURCE_PORT)
+            continue;
+
+         if (o->u.port.conv_func == NULL && o->u.port.output != NULL
+             && o->u.port.output->size == n->size
+             && o->u.port.output->width == 1)
+            up = o->u.port.output;
+         break;   // (the first, as calculate_effective_value has it)
+      }
+
+      if (up == NULL)
+         break;
+
+      n = up;
+   }
+
+   return n;
+}
+
+// The control `n` of gated switches has another value: what the two ends
+// of each switch that it controls say is made anew of what they hear, in
+// this cycle -- the nets of the two are to be looked at (stitch_touch),
+// where the kernel comes to their lot.  Only the switches of the lot
+// `only`, if one is given; not those of the lot `skip`
+static void stitch_ctl_touch(rt_model_t *m, rt_nexus_t *n,
+                             const rt_stitch_net_t *only,
+                             const rt_stitch_net_t *skip)
+{
+   for (const stitch_ep_t *own = ihash_get(g_stitch_ctls, (uintptr_t)n);
+        own != NULL; own = own->sw_ctl_next) {
+      // (an end of the switch, as its wire was registered with it: where
+      // it is now)
+      rt_stitch_net_t *wire = own->wire, *net = wire->comp;
+      const stitch_ep_t *e =
+         &(net->ep[(net == wire ? 0 : wire->at) + (own - wire->ep)]);
+
+      rt_stitch_net_t *on;
+      (void)stitch_peer(e, &on);
+
+      if ((only != NULL && net->lot != only)
+          || (skip != NULL && net->lot == skip))
+         continue;
+
+      if (stitch_trace())
+         fprintf(stderr, "#ST ctl net=%p net=%p\n", (void *)net, (void *)on);
+
+      stitch_touch(net);
+      stitch_touch(on);
+   }
+}
+
+// (the solver's watch on a control: its effective value changed.  A member
+// that is the control of switches of its own lot, and has the value that
+// the lot was worked out with: those switches have gone by it already --
+// stitch_relax_live -- and are not looked at again)
+static void stitch_ctl_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
+                          void *user)
+{
+   rt_nexus_t *n = user;
+   const stitch_hook_t *h = g_stitch_hooks == NULL
+      ? NULL : ihash_get(g_stitch_hooks, (uintptr_t)n);
+   if (h != NULL && h->epi >= 0 && !g_stitch_lots_stale) {
+      const stitch_ep_t *ep = &(h->net->ep[h->epi]);
+      if (ep->ctl_live && h->net->lot != NULL
+          && *(const uint8_t *)nexus_effective(n) == ep->ctl_val) {
+         stitch_ctl_touch(get_model(), n, NULL, h->net->lot);
+         return;
+      }
+   }
+
+   stitch_ctl_touch(get_model(), n, NULL, NULL);
+}
+
+// The hook of a control that is no member of a net (stitch_chook_wrap),
+// around the kernel's calculation of its driving value: that is its value
+// of this cycle (stitch_ctl_value), and its switches are looked at if it is
+// another than it was.  The solver's watch on the control sees its
+// EFFECTIVE value, which the kernel may put only when all the driving
+// values are calculated (a signal of which 'transaction, 'stable or 'quiet
+// is used; one that a port of mode inout is mapped to): the lots of the
+// switches would have been written by then, with the control as it was
+static void stitch_ctl_update_driving(rt_model_t *m, rt_nexus_t *n)
+{
+   stitch_hook_t *h = g_stitch_chooks == NULL
+      ? NULL : ihash_get(g_stitch_chooks, (uintptr_t)n);
+   if (unlikely(h == NULL)) {   // (a copy of its vtable on another nexus)
+      (*nexus_default_vtable.update_driving)(m, n);
+      return;
+   }
+
+   const uint8_t *val =
+      (n->flags & NET_F_EFFECTIVE) ? nexus_driving(n) : nexus_effective(n);
+   const uint8_t was = *val;
+
+   (*h->orig->update_driving)(m, n);
+   stitch_hook_keep(n);
+
+   if (*val != was && g_stitch_ctls != NULL)
+      stitch_ctl_touch(m, n, NULL, NULL);
+}
+
+// A switch of the library whose two ends are pins of the solver's nets:
+// from here on the solver passes values through it itself (stitch_relax_lot),
+// and its process is given nothing and asked nothing.  drv_a and drv_b are
+// the 'driver signals of its two ends (of a record, the first field), kind
+// what it does (1 tran, 2 rtran, 3 tranif0, 4 tranif1, 5 rtranif0, 6
+// rtranif1), ctl the signal of the control of a gated one (stitch_ctl_nexus)
+// and inst the scope of the switch.  False if the two are not the two ends
+// of a switch as the solver has them, or the kind is none that the library
+// has in the ends' kind of logic: the switch is its process's then, as it
+// always was.
+bool x_stitch_switch(sig_shared_t *drv_a, sig_shared_t *drv_b, int kind,
+                     sig_shared_t *ctl_ss, rt_scope_t *inst)
+{
+   rt_model_t *m = get_model();
+
+   // (NVC_STITCH_PROC_SWITCHES: the switches are left to their processes,
+   // a delta cycle each -- to tell what the solver makes of them from what
+   // the library's own code does)
+   static int off = -1;
+   if (off < 0)
+      off = getenv("NVC_STITCH_PROC_SWITCHES") != NULL;
+   if (off || drv_a == NULL || drv_b == NULL || g_stitch_by_id == NULL
+       || kind <= STITCH_SW_NONE || kind > STITCH_SW_RTRANIF1)
+      return false;
+
+   const bool gated = kind >= STITCH_SW_TRANIF0;
+   rt_nexus_t *ctl = ctl_ss == NULL ? NULL
+      : stitch_ctl_nexus(container_of(ctl_ss, rt_signal_t, shared), inst);
+   if (gated != (ctl != NULL))
+      return false;
+
+   stitch_ep_t *own_a =
+      stitch_end_by_driver(container_of(drv_a, rt_signal_t, shared));
+   stitch_ep_t *own_b =
+      stitch_end_by_driver(container_of(drv_b, rt_signal_t, shared));
+   if (own_a == NULL || own_b == NULL || own_a == own_b)
+      return false;
+
+   // The two ends where they are now
+   rt_stitch_net_t *wa = own_a->wire, *wb = own_b->wire;
+   rt_stitch_net_t *ca = wa->comp, *cb = wb->comp;
+   const int at_a = own_a - wa->ep, at_b = own_b - wb->ep;
+   stitch_ep_t *a = &(ca->ep[(ca == wa ? 0 : wa->at) + at_a]);
+   stitch_ep_t *b = &(cb->ep[(cb == wb ? 0 : wb->at) + at_b]);
+
+   // Pins that say and hear, of one kind of logic, each the other end of
+   // the other's switch as the groups have it (stitch_group)
+   if (a->sw_kind != STITCH_SW_NONE || b->sw_kind != STITCH_SW_NONE
+       || a->other[0] == NULL || b->other[0] == NULL
+       || a->dtype != a->otype || b->dtype != b->otype
+       || a->dtype != b->dtype || a->oid < 0 || b->oid < 0
+       || ihash_get(g_stitch_by_id, (uint64_t)a->oid + 1) != wb
+       || ihash_get(g_stitch_by_id, (uint64_t)b->oid + 1) != wa)
+      return false;
+
+   // (the gated switches of the library are of logic3d or logic3ds)
+   if (gated && a->dtype == STITCH_STD)
+      return false;
+
+   a->sw_kind = b->sw_kind = (uint8_t)kind;
+   a->sw_wire = wb;
+   a->sw_at = at_b;
+   b->sw_wire = wa;
+   b->sw_at = at_a;
+   a->sw_ctl = b->sw_ctl = ctl;
+
+   // What the two ends say is the solver's from here on: nothing, until
+   // their switch has been looked at
+   const stitch_ctr_t none = { 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN };
+   for (int k = 0; k < 2; k++) {
+      stitch_ep_t *e = k == 0 ? a : b;
+      rt_stitch_net_t *c = k == 0 ? ca : cb;
+      stitch_count(c, &(e->last), -1);
+      e->last = none;
+      e->mute = false;
+      c->n_sw++;
+      stitch_mark(c);
+      stitch_touch(c);
+   }
+
+   g_stitch_nswitch += 2;
+   g_stitch_lots_stale = true;
+
+   if (ctl != NULL) {
+      // The switches that a control has are in a list by its nexus; one
+      // watch on the scalar for all of them (as on a member of a net:
+      // x_stitch_net_register)
+      if (g_stitch_ctls == NULL)
+         g_stitch_ctls = ihash_new(64);
+
+      stitch_ep_t *first = ihash_get(g_stitch_ctls, (uintptr_t)ctl);
+      if (first == NULL) {
+         rt_watch_t *w = watch_new(m, stitch_ctl_cb, ctl, WATCH_EVENT, 1);
+         w->wakeable.vtable = &wakeable_stitch_vt;
+         assert(w->next_slot < w->num_slots);
+         w->signals[w->next_slot++] = ctl->signal;
+         sched_event(m, &(ctl->pending), &(w->wakeable));
+
+         // ... and, where it is no member of a net (stitch_member_update
+         // sees to those), a hook on its driving value, which is its value
+         // of the cycle before the watch sees it (stitch_ctl_update_driving)
+         if ((g_stitch_hooks == NULL
+              || ihash_get(g_stitch_hooks, (uintptr_t)ctl) == NULL)
+             && (g_stitch_chooks == NULL
+                 || ihash_get(g_stitch_chooks, (uintptr_t)ctl) == NULL)) {
+            if (g_stitch_chooks == NULL)
+               g_stitch_chooks = ihash_new(64);
+
+            stitch_hook_t *c = xcalloc(sizeof(stitch_hook_t));
+            c->epi = -2;
+            ihash_put(g_stitch_chooks, (uintptr_t)ctl, c);
+            stitch_chook_wrap(c, ctl);
+         }
+      }
+
+      a->sw_ctl_next = first;
+      ihash_put(g_stitch_ctls, (uintptr_t)ctl, own_a);
+   }
+
+   // (the ends as their wires were registered say the same of the switch
+   // as the ends where they are now: stitch_ctl_touch goes by them)
+   if (own_a != a)
+      *own_a = *a;
+   if (own_b != b)
+      *own_b = *b;
+
+   // (a cycle has to come for it: wake_stitch)
+   if (m->can_create_delta)
+      m->next_is_delta = true;
+
+   if (stitch_trace())
+      fprintf(stderr, "#ST switch kind %d: net=%p ep=%d, net=%p ep=%d%s\n",
+              kind, (void *)ca, (int)(a - ca->ep), (void *)cb,
+              (int)(b - cb->ep), ctl != NULL ? ", gated" : "");
+
+   return true;
+}
+
+// The wire that a signal -- the scalar `elem` of it, or the signal if it is
+// one scalar (-1) -- is a member of, by its name; NULL if it is none
+const char *x_stitch_wire_of(sig_shared_t *ss, int32_t elem)
+{
+   const rt_signal_t *s = container_of(ss, rt_signal_t, shared);
+
+   for (rt_stitch_net_t *w = g_stitch_nets; w; w = w->chain) {
+      // (its ends as they are now: among those of the net that it is part
+      // of)
+      const stitch_ep_t *eps = &(w->comp->ep[w->comp == w ? 0 : w->at]);
+      for (int i = 0; i < w->nep; i++) {
+         const stitch_ep_t *ep = &(eps[i]);
+         if (!ep->is_member || ep->drv[0] != s || ep->mnex == NULL)
+            continue;
+         // (the nexus of a scalar is where its bytes are: split_nexus)
+         else if (elem < 0 ? ep->mnex == &(s->nexus)
+                  : (int64_t)ep->mnex->offset
+                       == (int64_t)elem * ep->mnex->size)
+            return w->path;
+      }
+   }
+
+   return NULL;
 }
 
 // VHPIDIRECT %v strength query (sv_strength_pkg.sv_net_strength).
@@ -21935,20 +27363,61 @@ int32_t sv2vhdl_net_strength(const uint8_t *path, int32_t len)
    memcpy(buf, path, len);
    buf[len] = '\0';
    const char *p = buf;
-   if (*p == '.') p++;
 
-   for (rt_stitch_net_t *net = g_stitch_nets; net; net = net->chain) {
-      if (net->path == NULL || strcasecmp(net->path, p) != 0)
-         continue;
-      stitch_ctr_t c = stitch_resolve(net, NULL);
+   // By the path of the wire's signal, or by that of a port of a module
+   // that the net is reached through (inside the module the net is that
+   // port), in any spelling of it
+   rt_stitch_net_t *net = stitch_find_wire(p);
+   if (net != NULL) {
+      // (of the net that the wire is part of: shorts may join it to
+      // others)
+      stitch_ctr_t c = stitch_resolve(net->comp, NULL);
       const int32_t r = (c.val << 16) | (c.str << 8) | c.flags;
       if (getenv("SV2VHDL_KERNEL_DEBUG") != NULL)
          fprintf(stderr, "#VQ path='%s' -> %d\n", p, r);
       return r;
    }
+
    if (getenv("SV2VHDL_KERNEL_DEBUG") != NULL)
       fprintf(stderr, "#VQ path='%s' -> -1 (no kernel net)\n", p);
    return -1;
+}
+
+// Another path of a registered net: that of a port that the net is
+// reached through.  A strength query from inside a module names the net by
+// the module's port (sv2vhdl_net_strength).  Called from the resolver
+// plugin after it registered the net, which is then the first in the list.
+bool x_stitch_net_alias(const char *net_path, const char *alias)
+{
+   if (net_path == NULL || alias == NULL)
+      return false;
+
+   // The wire by any spelling of a name that it has (the plugin names it
+   // with dots, the kernel's own way to a signal with colons)
+   rt_stitch_net_t *net = stitch_find_wire(net_path);
+   if (net == NULL) {
+      if (*net_path == '.') net_path++;
+      for (net = g_stitch_nets; net; net = net->chain) {
+         if (net->path != NULL && strcasecmp(net->path, net_path) == 0)
+            break;
+      }
+      if (net == NULL)
+         return false;
+   }
+
+   if (*alias == '.') alias++;
+
+   if (stitch_find_wire(alias) == net)
+      return true;   // (a name of it already)
+
+   net->aliases = xrealloc_array(net->aliases, net->n_aliases + 1,
+                                 sizeof(char *));
+   char *copy = xstrdup(alias);
+   for (char *c = copy; *c; c++)
+      *c = tolower((unsigned char)*c);
+   net->aliases[net->n_aliases++] = copy;
+   stitch_name_wire(alias, net);
+   return true;
 }
 
 // Register one net's static endpoint sets.  Called (indirectly, via
@@ -21959,7 +27428,8 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
                            sig_shared_t **oth_ss,
                            const uint8_t *dtypes, const uint8_t *otypes,
                            sig_shared_t **echo_ss, const char *net_path,
-                           int32_t member_elem)
+                           const int32_t *elems, const int32_t *others,
+                           int32_t id)
 {
    // drv_ss/oth_ss carry 3 slots per endpoint (fields for l3ds record
    // implicits; scalar endpoints use slot 0 with slots 1-2 NULL)
@@ -21979,6 +27449,12 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
    rt_stitch_net_t *net =
       xcalloc_flex(sizeof(rt_stitch_net_t), nep, sizeof(stitch_ep_t));
    net->nep = nep;
+   net->root = -1;
+   net->comp = net;
+   net->cls = net;
+   net->id = id;
+   net->flush_now = UINT64_MAX;
+   int nmembers = 0;
    if (net_path != NULL) {
       if (*net_path == '.') net_path++;
       net->path = xstrdup(net_path);
@@ -21997,6 +27473,55 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
       ep->dtype = (stitch_type_t)dtypes[i];
       ep->otype = (stitch_type_t)otypes[i];
       ep->is_member = (ep->other[0] == ep->drv[0]);
+      ep->wire = net;
+
+      // The members are given outermost first: the wire, then the ports
+      // on the way to it (nvc_vhpi_stitch_net2)
+      if (ep->is_member) {
+         if (net->root < 0)
+            net->root = i;
+         ep->top = net->ntops == 0;
+         net->ntops += ep->top;
+      }
+
+      // The scalars of an end are of the size of its kind: one byte of
+      // std_ulogic; of logic3d the four of a subtype of natural, or the
+      // fewer of a range of the designer's.  (A signal of a type that is of
+      // no kind is taken for std_logic; of another size, it would be read
+      // and written as what it is not)
+      for (int f = 0; f < 2; f++) {
+         const rt_signal_t *ss = f == 0 ? ep->drv[0] : ep->other[0];
+         const stitch_type_t st = f == 0 ? ep->dtype : ep->otype;
+         if (ss == NULL)
+            continue;
+         const unsigned ssz = ss->nexus.size;
+         const bool fits = st == STITCH_STD ? ssz == 1
+            : st == STITCH_L3D ? (ssz == 1 || ssz == 2 || ssz == 4) : true;
+         if (!fits) {
+            if (stitch_dbg)
+               fprintf(stderr, "#STITCH decline: endpoint %d of %u-byte "
+                       "scalars, kind %d\n", i, ss->nexus.size, st);
+            free(net->path);
+            free(net);
+            return false;
+         }
+      }
+      // An end of a switch: the wire that the switch's other end is on
+      ep->oid = (others != NULL && !ep->is_member) ? others[i] : -1;
+      ep->group = -1;
+      ep->gnext = i;
+
+      // The scalar of a member's signal that the net is
+      const int32_t member_elem =
+         (elems != NULL && ep->is_member) ? elems[i] : -1;
+      nmembers += ep->is_member;
+
+      // The kinds of logic that the solver can give a member a value
+      // of (stitch_unresolved_driving)
+      ep->writes = ep->is_member && ep->drv[0] != NULL
+         && (ep->otype == STITCH_L3D
+             || (ep->otype == STITCH_STD
+                 && (ep->drv[0]->shared.flags & SIG_F_STD_LOGIC)));
       ep->echo = (echo_ss == NULL || echo_ss[i] == NULL)
          ? NULL : container_of(echo_ss[i], rt_signal_t, shared);
 
@@ -22010,10 +27535,19 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
                  && !(ep->is_member && member_elem >= 0))) {
             if (stitch_dbg)
                fprintf(stderr, "#STITCH decline: endpoint %d shape\n", i);
+            free(net->path);
             free(net);
             return false;
          }
       }
+   }
+
+   // (Every end has the shape of one: nothing is declined from here on,
+   // so no member is left with the plug of a net that is not)
+   for (int i = 0; i < nep; i++) {
+      stitch_ep_t *ep = &(net->ep[i]);
+      const int32_t member_elem =
+         (elems != NULL && ep->is_member) ? elems[i] : -1;
 
       if (ep->is_member) {
          rt_nexus_t *mn = &(ep->drv[0]->nexus);
@@ -22049,10 +27583,34 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
       }
    }
 
-   // Seed counts from current (post-initial) values
+   // The ends that are switches to one and the same other wire: a group
+   // (stitch_resolve_group).  With shorts the groups are made anew, by the
+   // nets that the wires are then (stitch_compose)
+   {
+      LOCAL stitch_gkey_t *keys = xmalloc_array(nep, sizeof(stitch_gkey_t));
+      LOCAL int32_t *next = xmalloc_array(nep, sizeof(int32_t));
+      (void)stitch_group(net, false, keys, next);
+   }
+
+   // A port that is a member of the net of its actual is no source of
+   // it from here on (mx_port_driven), which the members' hooks say when
+   // they are installed below.  (Until then a member is counted with what
+   // such a port of it drives, which that port is counted with as well:
+   // the same value twice, and each member is counted anew when the first
+   // view is written to it)
+   if (nmembers > 1)
+      g_stitch_multi++;
+
+   // Seed counts from current (post-initial) values.  (Of a net that is
+   // registered while the simulation runs, where the nets are made,
+   // stitch_compose: what a member says is the fold of its sources, one of
+   // which may be a conversion, and that cannot run here on behalf of the
+   // process that called)
+   const bool live = m->iteration >= 0;
    for (int i = 0; i < nep; i++) {
       stitch_ep_t *ep = &(net->ep[i]);
-      ep->last = stitch_classify(net, ep);
+      ep->last = live ? (stitch_ctr_t){ 0, STITCH_ST_HIGHZ, STITCH_FL_UNDRIVEN }
+         : stitch_classify(net, ep);
       if (stitch_trace())
          fprintf(stderr, "#ST seed net=%p ep=%d m=%d (%u,%u,%u)\n",
                  (void *)net, i, ep->is_member,
@@ -22069,7 +27627,19 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
             continue;
          rt_watch_t *w = watch_new(m, stitch_event_cb, net,
                                    WATCH_EVENT, 1);
-         model_set_event_cb(m, net->ep[i].drv[f], w);
+         w->wakeable.vtable = &wakeable_stitch_vt;
+         if (net->ep[i].is_member && net->ep[i].mnex != NULL) {
+            // A member: on the scalar that the net is, which may be one of
+            // a vector's.  (On the whole signal, as model_set_event_cb has
+            // it, the watch would be woken by every scalar of the vector,
+            // and every scalar's list would have the watches of all the
+            // nets that the others are)
+            assert(w->next_slot < w->num_slots);
+            w->signals[w->next_slot++] = net->ep[i].drv[f];
+            sched_event(m, &(net->ep[i].mnex->pending), &(w->wakeable));
+         }
+         else
+            model_set_event_cb(m, net->ep[i].drv[f], w);
          if (net->ep[i].is_member && f == 0)
             net->ep[i].watch = w;
       }
@@ -22081,11 +27651,60 @@ bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
    for (int i = 0; i < nep; i++)
       stitch_hook_install(net, i);
 
-   // Publish initial views
-   stitch_update_views(m, net);
+   // The net's place in the order of the kernel's driving values
+   // (stitch_want_flush): where its outermost member is
+   if (net->root >= 0 && net->ep[net->root].mnex != NULL
+       && g_stitch_hooks != NULL) {
+      rt_signal_t *fs = xcalloc(sizeof(rt_signal_t) + 8);
+      fs->n_nexus = 1;
+      fs->shared.size = 1;
+      fs->nexus.vtable = &nexus_default_vtable;
+      fs->nexus.signal = fs;
+      fs->nexus.width  = 1;
+      fs->nexus.size   = 1;
+      // (where the highest of the net's members is)
+      for (int i = 0; i < nep; i++) {
+         if (net->ep[i].is_member && net->ep[i].mnex != NULL)
+            fs->nexus.rank = MAX(fs->nexus.rank, net->ep[i].mnex->rank);
+      }
+      fs->nexus.last_event   = TIME_HIGH;
+      fs->nexus.event_delta  = DELTA_CYCLE_MAX;
+      fs->nexus.active_delta = DELTA_CYCLE_MAX;
+
+      stitch_hook_t *fh = xcalloc(sizeof(stitch_hook_t));
+      fh->net = net;
+      fh->epi = -1;
+      ihash_put(g_stitch_hooks, (uintptr_t)&(fs->nexus), fh);
+      stitch_hook_wrap(fh, &(fs->nexus));
+      net->fnex = &(fs->nexus);
+      net->own_rank = fs->nexus.rank;
+   }
+
+   // Publish initial views.  Of a net that is registered while the
+   // simulation runs (a signal that a short makes a wire,
+   // nvc_vhpi_stitch_short), in the next cycle, where the nets are written
+   // (stitch_compose): a value that came here, among the processes, would
+   // be there for those that run after this one and not for the others
+   if (!live)
+      stitch_update_views(m, net);
+   else {
+      net->late = true;
+      g_stitch_stale = true;
+      if (m->can_create_delta)
+         m->next_is_delta = true;
+   }
 
    net->chain = g_stitch_nets;
    g_stitch_nets = net;
+
+   if (net->path != NULL)
+      stitch_name_wire(net->path, net);
+
+   if (id >= 0) {
+      if (g_stitch_by_id == NULL)
+         g_stitch_by_id = ihash_new(256);
+      ihash_put(g_stitch_by_id, (uint64_t)id + 1, net);
+   }
 
    if (stitch_dbg) {
       fprintf(stderr, "#STITCH net registered: %d endpoints\n", nep);
@@ -22910,6 +28529,15 @@ void x_convert_out(void *ptr, sig_shared_t *ss, uint32_t offset, int32_t count)
 
       src->chain_output = cf->outputs;
       cf->outputs = src;
+
+      // A port of mode inout has the effective value of its actual,
+      // through the conversion.  What the conversion is to says so when
+      // its effective value is calculated (update_effective), as what a
+      // port is mapped to plainly does (x_map_signal): without that the
+      // port kept the value it had when it last drove, whatever another
+      // source put on the actual since
+      if (cf->effective.handle != JIT_HANDLE_INVALID)
+         n->flags |= NET_F_EFFECTIVE;
    }
 }
 

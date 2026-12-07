@@ -57,6 +57,8 @@ static const vhpi_test_t tests[] = {
    { "issue1240", issue1240_startup },
    { "vhpi16",    vhpi16_startup },
    { "issue1301", NULL },
+   { "mxshort1",  mxshort1_startup },
+   { "mxshort2",  mxshort2_startup },
    { NULL,        NULL },
 };
 

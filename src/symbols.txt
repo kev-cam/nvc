@@ -135,6 +135,12 @@
   nvc_vhpi_get_port_map;
   nvc_vhpi_get_port_map_nets;
   nvc_vhpi_get_port_map_spans;
+  nvc_vhpi_get_port_map_hops;
+  nvc_vhpi_stitch_net_alias;
+  nvc_vhpi_stitch_net;
+  nvc_vhpi_stitch_net2;
+  nvc_vhpi_stitch_short;
+  nvc_vhpi_stitch_switch;
   nvc_vhpi_get_driver_type;
   nvc_vhpi_get_driver_type_attrs;
   nvc_vhpi_sched_watch;

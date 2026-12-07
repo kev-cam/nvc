@@ -34,9 +34,9 @@ which nvc
 # resolver2_tran: two switches in series per chain, the wire between them a
 # part of a signal named in two ways; these go to the kernel's net solver,
 # which finds the signal of a net in the same way.  resolver2_apart: two
-# such chains on wires that nvc cannot name, so that they are one net by
-# their spelling; the solver has to decline it, since the kernel joined
-# the ends to different scalars.  resolver2_l3d: chains on elements of
+# such chains on elements of a port without bounds, which are spelled
+# alike in the port maps of the switches: the nets are those of what the
+# port is mapped to, and are two.  resolver2_l3d: chains on elements of
 # arrays of logic3d that are not called so; the solver has to take their
 # wires for logic3d all the same.
 
@@ -722,10 +722,12 @@ library sv2vhdl;
 use work.resolver2_pkg.all;
 
 -- Switches on two elements of a port that is an array without bounds of
--- vectors without bounds: nvc has no name for either, and both are
--- spelled alike
+-- vectors without bounds: nvc has no name for either from the port map
+-- of the switch, and both are spelled alike.  Their nets are those of what
+-- the port is mapped to, which has bounds and a name for each element
+-- (resolver3.sh: a port of any mode passes its net on)
 entity resolver2_apart_sub is
-  port (aa : inout slv_arr2);
+  port (aa : out slv_arr2);
 end entity;
 
 architecture a of resolver2_apart_sub is
@@ -844,8 +846,12 @@ grep -q -- "--- Net: .resolver2.vq(3 downto 2) " pre.txt
 grep -q -- "--- Net: .resolver2.bw.bp " pre.txt
 grep -q -- "--- Net: .resolver2.ux(3 downto 2) " pre.txt
 grep -q -- "--- Net: .resolver2.vc(1 downto 0) " pre.txt
-grep -q -- "--- Net: .resolver2.uq.q(3) " pre.txt
-grep -q -- "--- Net: .resolver2.uq.q(0) " pre.txt
+# (the port of the entity is of mode inout: its net is that of the signal it
+# is mapped to, which is reached through the port)
+grep -q -- "--- Net: .resolver2.vu(3) " pre.txt
+grep -q -- "--- Net: .resolver2.vu(0) " pre.txt
+grep -q -- "  through: .resolver2.uq.q(3)" pre.txt
+grep -q -- "  through: .resolver2.uq.q(0)" pre.txt
 grep -q -- "--- Net: .resolver2.pa.s(0) " pre.txt
 grep -q -- "--- Net: .resolver2.pb.s(0) " pre.txt
 grep -q -- "--- Net: .resolver2.bx.bp " pre.txt
@@ -889,15 +895,17 @@ grep -q "kernel solver took 42 net(s), 0 declined" run.txt
 grep -q "PASSED every chain passes its own value" run.txt
 if grep -q "Warning: resolver" run.txt; then exit 1; fi
 
-# Two wires that are one net by their spelling: the plugin says so of each
-# of the four pins, and the kernel's solver declines the net, because the
-# ends are not all joined to one scalar
+# Two wires that are one net by their spelling in the port maps of the
+# switches on them: they are the nets of two elements of the signal that
+# their module's port is mapped to
 nvc --std=2040 -e resolver2_apart
 nvc --std=2040 -r --stop-time=10ns --load=$plugin resolver2_apart \
   >apart.txt 2>&1 || { cat apart.txt; exit 1; }
 grep "kernel solver took\|kernel declined\|PASSED\|Warning" apart.txt
-[ $(grep -c "Warning: resolver.*aa(?)(1), of which nvc cannot tell the part" apart.txt) = 4 ]
-grep -q "kernel declined .resolver2_apart.u.aa(?)(1) " apart.txt
+if grep -q "Warning: resolver\|kernel declined" apart.txt; then exit 1; fi
+grep -q "kernel solver took 6 net(s), 0 declined" apart.txt
+grep -q -- "--- Net: .resolver2_apart.m(0)(1)  (3 endpoints)" apart.txt
+grep -q -- "--- Net: .resolver2_apart.m(1)(1)  (3 endpoints)" apart.txt
 grep -q "PASSED the two wires are not shorted" apart.txt
 
 # Wires of logic3d in arrays that are not called so.  A switch's pins are

@@ -67,13 +67,24 @@ void model_set_phase_cb(rt_model_t *m, model_phase_t phase, rt_event_fn_t fn,
 rt_watch_t *model_set_event_cb(rt_model_t *m, rt_signal_t *s, rt_watch_t *w);
 
 // #75 kernel net solver registration (called via the VHPI extension).
-// member_elem >= 0 selects one element of a vector member signal (the
+// A net may have several members: its signal, and the ports on the way to
+// it that have a value of their own.  elems[i] >= 0 selects, for the
+// endpoint i that is a member, one element of a vector member signal (the
 // canonical element offset, left-to-right storage order); -1 = whole.
 bool x_stitch_net_register(int nep, sig_shared_t **drv_ss,
                            sig_shared_t **oth_ss,
                            const uint8_t *dtypes, const uint8_t *otypes,
                            sig_shared_t **echo_ss, const char *net_path,
-                           int32_t member_elem);
+                           const int32_t *elems, const int32_t *others,
+                           int32_t id);
+bool x_stitch_net_alias(const char *net_path, const char *alias);
+bool x_stitch_short(const char *path_a, const char *path_b, bool on);
+bool x_stitch_switch(sig_shared_t *drv_a, sig_shared_t *drv_b, int kind,
+                     sig_shared_t *ctl_ss, rt_scope_t *inst);
+bool x_stitch_is_wire(const char *path);
+bool x_stitch_can_register(void);
+void x_stitch_defer(void (*fn)(void));
+const char *x_stitch_wire_of(sig_shared_t *ss, int32_t elem);
 void model_set_timeout_cb(rt_model_t *m, uint64_t when, rt_event_fn_t fn,
                           void *user);
 
