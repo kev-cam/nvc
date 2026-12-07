@@ -27,6 +27,7 @@
 #include "rt/rt.h"
 #include "rt/structs.h"
 #include "rt/wave.h"
+#include "thread.h"
 #include "tree.h"
 #include "type.h"
 #include "vlog/vlog-node.h"
@@ -37,6 +38,12 @@
 #include <limits.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef __linux__
+#include "svcd/svcd.h"
+#include "svcd/svcd_nvc.h"
+#define HAVE_SVCD 1
+#endif
 
 #if !defined __CYGWIN__ && !defined __MINGW32__
 #include <libgen.h>
@@ -95,6 +102,9 @@ typedef struct _fst_data {
    rt_signal_t   *signal;
    unsigned       size;
    unsigned       count;
+   unsigned       index;    // In wave_dumper_t's dumped
+   unsigned       vsize;    // svcd: bytes of the signal's value
+   rt_tap_t      *tap;      // svcd: the in-line receiver it is dumped by
    fstHandle      handle[];
 } fst_data_t;
 
@@ -126,6 +136,17 @@ typedef struct _wave_dumper {
    hash_t        *typecache;
    fst_type_t    *datatypes[DT_STRING + 1];
    data_array_t   dumped;
+   hash_t        *bysignal;   // rt_signal_t -> fst_data_t
+#ifdef HAVE_SVCD
+   svcd_writer   *svcd;       // --format=svcd: the store, else NULL
+   char          *svcd_wp;    // Write pointer in the store's log
+   int            svcd_lock;  // Taps run on the thread of the change
+   bool           svcd_mark;  // The next record needs a TIME before it
+   uint64_t       svcd_now;
+   unsigned       svcd_delta;
+   uint64_t       svcd_first; // Time of the first record of the segment
+   char          *svcd_hier;  // The FST file the declarations go to
+#endif
 } wave_dumper_t;
 
 static glob_array_t incl;
@@ -362,6 +383,309 @@ static void fst_event_cb(uint64_t now, rt_signal_t *s, rt_watch_t *w,
 
    if (likely(data != NULL))
       (*data->type->fn)(w, data);
+}
+
+#ifdef HAVE_SVCD
+////////////////////////////////////////////////////////////////////////////////
+// --format=svcd: a Super-VCD store (thirdparty/svcd, dialect "nvc")
+//
+// The declarations are the FST writer's, to a scratch FST file that only
+// the hierarchy is taken from.  Each dumped signal has a net tap on it,
+// called in line at the event in every delta cycle, which appends the
+// signal's raw bytes to the store's log: no formatting, no queueing, no
+// postponed callback.  The store's reader formats them (svcd_nvc.h).  At
+// the end of a time step, when the log is over the segment size, it is
+// sealed: the store forks and the child compresses and writes it.
+
+static inline void svcd_lock(wave_dumper_t *wd)
+{
+   while (__atomic_exchange_n(&wd->svcd_lock, 1, __ATOMIC_ACQUIRE))
+      spin_wait();
+}
+
+static inline void svcd_unlock(wave_dumper_t *wd)
+{
+   __atomic_store_n(&wd->svcd_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline char *svcd_put(char *wp, const void *p, size_t n)
+{
+   memcpy(wp, p, n);
+   return wp + n;
+}
+
+static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
+                        const void *value, size_t size)
+{
+   fst_data_t *data = user;
+   wave_dumper_t *wd = data->dumper;
+
+   svcd_lock(wd);
+
+   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, size + 32);
+
+   if (wd->svcd_mark || now != wd->svcd_now || delta != wd->svcd_delta) {
+      const uint32_t tag = SVCD_NVC_M_TIME;
+      const uint32_t d32 = delta;
+      wp = svcd_put(wp, &tag, 4);
+      wp = svcd_put(wp, &now, 8);
+      wp = svcd_put(wp, &d32, 4);
+      if (wd->svcd_mark)
+         wd->svcd_first = now;
+      wd->svcd_now   = now;
+      wd->svcd_delta = delta;
+      wd->svcd_mark  = false;
+   }
+
+   const uint32_t tag = data->index;
+   wp = svcd_put(wp, &tag, 4);
+   wp = svcd_put(wp, value, size);
+
+   wd->svcd_wp = wp;
+
+   svcd_unlock(wd);
+}
+
+// The values of every dumped signal now: the keyframe of a segment
+static void *svcd_keyframe(wave_dumper_t *wd, uint64_t now, size_t *len)
+{
+   size_t total = 8;
+   for (int i = 0; i < wd->dumped.count; i++)
+      total += wd->dumped.items[i]->vsize;
+
+   char *kf = xmalloc(total), *p = kf;
+   p = svcd_put(p, &now, 8);
+   for (int i = 0; i < wd->dumped.count; i++) {
+      fst_data_t *data = wd->dumped.items[i];
+      p = svcd_put(p, signal_value(data->signal), data->vsize);
+   }
+
+   *len = total;
+   return kf;
+}
+
+static void svcd_seal(wave_dumper_t *wd, uint64_t now)
+{
+   size_t kflen;
+   void *kf LOCAL = svcd_keyframe(wd, now, &kflen);
+
+   if (svcd_writer_seal(wd->svcd, wd->svcd_wp, wd->svcd_first, now,
+                        kf, kflen) != 0)
+      fatal("cannot seal a segment of the waveform store");
+
+   wd->svcd_wp   = svcd_writer_log_begin(wd->svcd);
+   wd->svcd_mark = true;
+}
+
+static void svcd_end_step(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+   if (wd->svcd == NULL)
+      return;
+
+   const size_t used = wd->svcd_wp - svcd_writer_log_begin(wd->svcd);
+   if (used >= svcd_writer_segment_bytes(wd->svcd))
+      svcd_seal(wd, model_now(m, NULL));
+
+   model_set_phase_cb(m, END_TIME_STEP, svcd_end_step, wd);
+}
+
+static void svcd_close(rt_model_t *m, void *arg)
+{
+   wave_dumper_t *wd = arg;
+
+   const uint64_t now = model_now(m, NULL);
+
+   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, 32);
+   if (wd->svcd_mark) {
+      // An empty segment would not be written: it has the time at least
+      const uint32_t tag = SVCD_NVC_M_TIME, d32 = 0;
+      wp = svcd_put(wp, &tag, 4);
+      wp = svcd_put(wp, &now, 8);
+      wp = svcd_put(wp, &d32, 4);
+      wd->svcd_first = now;
+   }
+   const uint32_t tag = SVCD_NVC_M_END;
+   wp = svcd_put(wp, &tag, 4);
+   wp = svcd_put(wp, &now, 8);
+   wd->svcd_wp = wp;
+
+   svcd_seal(wd, now);
+
+   if (wd->dumped.count == 0)
+      warnf("no signals were written to the waveform dump: none matched "
+            "the include patterns or scopes, or none had a type that can "
+            "be dumped");
+
+   char err[256];
+   if (svcd_writer_close(wd->svcd, err, sizeof(err)) != 0)
+      fatal("waveform store: %s", err);
+
+   wd->svcd  = NULL;
+   wd->model = NULL;
+}
+
+static void svcd_section(text_buf_t *tb, uint32_t type, const void *p,
+                         size_t len)
+{
+   const uint32_t head[2] = { type, 0 };
+   const uint64_t len64 = len;
+   tb_catn(tb, (const char *)head, 8);
+   tb_catn(tb, (const char *)&len64, 8);
+   tb_catn(tb, p, len);
+}
+
+static void svcd_put_var(text_buf_t *tb, fst_data_t *data)
+{
+   const fst_type_t *ft = data->type;
+   svcd_nvc_var v = {
+      .vartype = ft->vartype,
+      .esize   = data->signal->nexus.size,
+      .size    = data->size,
+      .count   = data->count,
+      .tsize   = ft->size,
+      .vsize   = data->vsize,
+   };
+
+   text_buf_t *aux = tb_new();
+
+   if (ft->fn == fst_fmt_int)
+      v.fmt = SVCD_NVC_F_INT;
+   else if (ft->fn == fst_fmt_real)
+      v.fmt = SVCD_NVC_F_REAL;
+   else if (ft->fn == fst_fmt_physical) {
+      v.fmt = SVCD_NVC_F_PHYSICAL;
+      // fst_make_unit_map: largest first, down to the primary unit
+      uint32_t n = 1;
+      while (ft->u.units[n - 1].mult != 1)
+         n++;
+      tb_catn(aux, (const char *)&n, 4);
+      for (int i = 0; i < n; i++) {
+         const int64_t mult = ft->u.units[i].mult;
+         const uint32_t len = strlen(ft->u.units[i].name);
+         tb_catn(aux, (const char *)&mult, 8);
+         tb_catn(aux, (const char *)&len, 4);
+         tb_catn(aux, ft->u.units[i].name, len);
+         while (tb_len(aux) % 4) tb_append(aux, '\0');
+      }
+   }
+   else if (ft->fn == fst_fmt_chars) {
+      v.fmt = SVCD_NVC_F_CHARS;
+      if (ft->u.map != NULL)
+         tb_cat(aux, ft->u.map);
+   }
+#if !USE_FST_ENUMS
+   else if (ft->fn == fst_fmt_enum) {
+      v.fmt = SVCD_NVC_F_ENUM;
+      const uint32_t hd[2] = { ft->u.literals.count, ft->u.literals.size };
+      tb_catn(aux, (const char *)hd, 8);
+      tb_catn(aux, ft->u.literals.strings, hd[0] * hd[1]);
+   }
+#endif
+   else if (ft->fn == fst_fmt_logic3d) {
+      v.fmt = SVCD_NVC_F_LOGIC3D;
+      tb_catn(aux, logic3d_map, 8);
+   }
+   else if (ft->fn == fst_fmt_verilog) {
+      v.fmt = SVCD_NVC_F_VERILOG;
+      tb_catn(aux, "01zx", 4);
+   }
+   else
+      fatal_trace("no svcd format for a waveform type");
+
+   v.auxlen = tb_len(aux);
+   tb_catn(tb, (const char *)&v, sizeof(v));
+   for (int i = 0; i < data->count; i++) {
+      const uint32_t h = data->handle[i];
+      tb_catn(tb, (const char *)&h, 4);
+   }
+   tb_catn(tb, tb_get(aux), tb_len(aux));
+   while (tb_len(tb) % 4) tb_append(tb, '\0');
+
+   tb_free(aux);
+}
+
+// The declarations are done: the store's schema is the VCD header the FST
+// writer gives them, and how to format each variable
+static void svcd_put_schema(wave_dumper_t *wd)
+{
+   // (fstReaderOpen refuses a file with declarations and no values)
+   fstWriterEmitTimeChange(wd->fst_ctx, 0);
+   for (int i = 0; i < wd->dumped.count; i++) {
+      fst_data_t *data = wd->dumped.items[i];
+      (*data->type->fn)(NULL, data);
+   }
+   fstWriterClose(wd->fst_ctx);
+   wd->fst_ctx = NULL;
+
+   char *header = NULL;
+   size_t hlen = 0;
+   FILE *f = open_memstream(&header, &hlen);
+   if (f == NULL)
+      fatal_errno("open_memstream");
+
+   if (wd->dumped.count == 0)
+      vcd_write_empty(f, 0);
+   else {
+      void *xc = fstReaderOpen(wd->svcd_hier);
+      if (xc == NULL)
+         fatal("fstReaderOpen failed for the waveform declarations");
+
+      fstReaderSetVcdExtensions(xc, standard() != STD_MX);
+      if (!fstReaderProcessHier(xc, f))
+         fatal("fstReaderProcessHier failed");
+      fstReaderClose(xc);
+   }
+   fclose(f);
+
+   if (unlink(wd->svcd_hier) != 0)
+      fatal_errno("unlink: %s", wd->svcd_hier);
+   char *tmpdir = dirname(wd->svcd_hier);
+   if (rmdir(tmpdir) != 0)
+      fatal_errno("rmdir: %s", tmpdir);
+   free(wd->svcd_hier);
+   wd->svcd_hier = NULL;
+
+   text_buf_t *vars = tb_new();
+   const uint32_t nvars = wd->dumped.count;
+   tb_catn(vars, (const char *)&nvars, 4);
+   for (int i = 0; i < wd->dumped.count; i++)
+      svcd_put_var(vars, wd->dumped.items[i]);
+
+   text_buf_t *blob = tb_new();
+   svcd_section(blob, SVCD_NVC_S_HEADER, header, hlen);
+   svcd_section(blob, SVCD_NVC_S_VARS, tb_get(vars), tb_len(vars));
+   const char *info = PACKAGE_STRING;
+   svcd_section(blob, SVCD_NVC_S_INFO, info, strlen(info));
+
+   if (svcd_writer_put_schema(wd->svcd, SVCD_NVC_DIALECT, tb_get(blob),
+                              tb_len(blob)) != 0)
+      fatal("cannot write the schema of the waveform store");
+
+   tb_free(blob);
+   tb_free(vars);
+   free(header);
+}
+#endif  // HAVE_SVCD
+
+// The variable is declared: its value changes go to the dump from now on
+static void wave_watch(wave_dumper_t *wd, fst_data_t *data)
+{
+   data->index = wd->dumped.count;
+   APUSH(wd->dumped, data);
+   hash_put(wd->bysignal, data->signal, data);
+
+#ifdef HAVE_SVCD
+   if (wd->svcd != NULL) {
+      // The tap is called now with the value now, the initial value
+      data->vsize = data->signal->shared.size;
+      data->tap = tap_signal(wd->model, data->signal, svcd_tap_cb, data);
+      return;
+   }
+#endif
+
+   data->watch = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
+   model_set_event_cb(wd->model, data->signal, data->watch);
 }
 
 static fst_unit_t *fst_make_unit_map(type_t type)
@@ -794,16 +1118,10 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       fstWriterSetAttrEnd(wd->fst_ctx);
    }
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
    data->decl   = d;
    data->signal = s;
    data->dumper = wd;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
-
-   model_set_event_cb(wd->model, data->signal, data->watch);
-
-   APUSH(wd->dumped, data);
+   wave_watch(wd, data);
 }
 
 static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
@@ -836,15 +1154,9 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
 
    data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type, 0);
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
    data->decl   = d;
    data->signal = s;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
-
-   model_set_event_cb(wd->model, data->signal, data->watch);
-
-   APUSH(wd->dumped, data);
+   wave_watch(wd, data);
 
    if (wd->gtkw != NULL)
       fprintf(wd->gtkw->file, "%s.%s\n", tb_get(wd->gtkw->hier), tb_get(tb));
@@ -968,8 +1280,8 @@ static void fst_create_record_array_var(wave_dumper_t *wd, tree_t d,
 static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
                           rt_signal_t *s, text_buf_t *tb)
 {
-   rt_watch_t *w = find_watch(&(s->nexus), fst_event_cb);
-   if (w == NULL) {
+   fst_data_t *data = hash_get(wd->bysignal, s);
+   if (data == NULL) {
       // The primary signal was not dumped: an --exclude pattern, or an
       // --include pattern or --dump-scope it is outside, left it out (or
       // its type cannot be dumped, which then fails here too).  This name
@@ -982,7 +1294,6 @@ static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
       return;
    }
 
-   fst_data_t *data = w->user_data;
    if (data->count != 1)
       return;   // Cannot handle for now
 
@@ -1014,7 +1325,7 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
       rt_signal_t *s = find_signal(scope, d);
       if (s == NULL)
          return;
-      else if (s->where != d || find_watch(&(s->nexus), fst_event_cb) != NULL)
+      else if (s->where != d || hash_get(wd->bysignal, s) != NULL)
          fst_alias_var(wd, d, scope, s, tb);  // Collapsed with another signal
       else if (type_is_array(type))
          fst_create_array_var(wd, d, s, type, tb);
@@ -1139,15 +1450,9 @@ static void fst_process_verilog(wave_dumper_t *wd, rt_scope_t *scope,
       FST_SVT_NONE,
       data->type->sdt);
 
-   assert(find_watch(&(s->nexus), fst_event_cb) == NULL);
-
    data->decl   = wrap;
    data->signal = s;
-   data->watch  = watch_new(wd->model, fst_event_cb, data, WATCH_POSTPONED, 1);
-
-   model_set_event_cb(wd->model, data->signal, data->watch);
-
-   APUSH(wd->dumped, data);
+   wave_watch(wd, data);
 
    gtkw_end_of_signal(wd->gtkw, tb_get(tb));
 }
@@ -1415,6 +1720,16 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       wd->gtkw = NULL;
    }
 
+#ifdef HAVE_SVCD
+   if (wd->svcd != NULL) {
+      // The taps gave the initial values when they were attached
+      svcd_put_schema(wd);
+      model_set_phase_cb(m, END_TIME_STEP, svcd_end_step, wd);
+      model_set_phase_cb(m, END_OF_SIMULATION, svcd_close, wd);
+      return;
+   }
+#endif
+
    // Emitting the initial values must happen after all FST variables
    // are created to avoid expensive mmap/munmap calls
    for (int i = 0; i < wd->dumped.count; i++) {
@@ -1432,8 +1747,30 @@ wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,
    wd->top       = top;
    wd->last_time = UINT64_MAX;
    wd->typecache = hash_new(128);
+   wd->bysignal  = hash_new(1024);
 
-   if (format == WAVE_FORMAT_VCD) {
+   if (format == WAVE_FORMAT_SVCD) {
+#ifdef HAVE_SVCD
+      char tmpdir[PATH_MAX];
+      checked_sprintf(tmpdir, PATH_MAX, "%s/svcdXXXXXX",
+                      getenv("TMPDIR") ?: "/tmp");
+      if (mkdtemp(tmpdir) == NULL)
+         fatal_errno("mkdtemp");
+
+      char err[256];
+      wd->svcd = svcd_writer_open(file, NULL, err, sizeof(err));
+      if (wd->svcd == NULL)
+         fatal("%s", err);
+
+      wd->svcd_wp   = svcd_writer_log_begin(wd->svcd);
+      wd->svcd_mark = true;
+      wd->svcd_hier = xasprintf("%s/hier.fst", tmpdir);
+      wd->fst_ctx   = fstWriterCreate(wd->svcd_hier, 1);
+#else
+      fatal("this build of nvc cannot write the svcd waveform format");
+#endif
+   }
+   else if (format == WAVE_FORMAT_VCD) {
 #if defined __CYGWIN__ || defined __MINGW32__
       const char *tmpdir = ".";
 #else
@@ -1486,6 +1823,7 @@ void wave_dumper_free(wave_dumper_t *wd)
    ACLEAR(wd->dumped);
 
    hash_free(wd->typecache);
+   hash_free(wd->bysignal);
    free(wd);
 }
 

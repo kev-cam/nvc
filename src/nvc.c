@@ -1098,6 +1098,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
             wave_fmt = WAVE_FORMAT_VCD;
          else if (strcmp(optarg, "fst") == 0)
             wave_fmt = WAVE_FORMAT_FST;
+         else if (strcmp(optarg, "svcd") == 0)
+            wave_fmt = WAVE_FORMAT_SVCD;
          else
             fatal("invalid waveform format: %s", optarg);
          break;
@@ -1234,8 +1236,8 @@ static int run_cmd(int argc, char **argv, cmd_state_t *state)
 
    wave_dumper_t *dumper = NULL;
    if (wave_fname != NULL) {
-      const char *name_map[] = { "FST", "VCD" };
-      const char *ext_map[]  = { "fst", "vcd" };
+      const char *name_map[] = { "FST", "VCD", "Super-VCD" };
+      const char *ext_map[]  = { "fst", "vcd", "svcd" };
       char *tmp LOCAL = NULL, *tmp2 LOCAL = NULL;
 
       if (*wave_fname == '\0') {
@@ -2630,7 +2632,7 @@ static void usage(void)
              "Exclude signals matching GLOB from waveform dump" },
            { "--exit-severity={note,warning,error,failure}",
              "Exit after an assertion failure of this severity" },
-           { "--format={fst,vcd}", "Waveform dump format" },
+           { "--format={fst,vcd,svcd}", "Waveform dump format" },
            { "--include=GLOB",
              "Include signals matching GLOB in waveform dump" },
            { "--export-resolvers=DIR",

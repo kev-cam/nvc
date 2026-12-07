@@ -14,6 +14,16 @@ lib_libthirdparty_a_SOURCES = \
 	thirdparty/sha1.h \
 	thirdparty/svrand.c
 
+lib_libthirdparty_a_SOURCES += \
+	thirdparty/svcd/svcd-linux.c \
+	thirdparty/svcd/svcd.h \
+	thirdparty/svcd/svcd_internal.h
+
+EXTRA_DIST += \
+	thirdparty/svcd/svcd_util.c \
+	thirdparty/svcd/svcd_writer.c \
+	thirdparty/svcd/README.md
+
 if GNULIB_MEMMEM
 lib_libthirdparty_a_SOURCES += thirdparty/memmem.c thirdparty/str-two-way.h
 endif

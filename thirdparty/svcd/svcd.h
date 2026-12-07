@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * SPDX-FileCopyrightText: 2026 D. Kevin Cameron
+ *
+ * Super-VCD (libsvcd): a fragmented waveform store.
+ *
+ * A writer appends raw change records to an in-memory log.  When the log
+ * passes the segment size, svcd_writer_seal() forks; the child compresses
+ * the log into a segment file and exits, and the parent carries on in a
+ * fresh buffer.  The files in a store are the truth: a schema file written
+ * once at open, numbered segments, and an append-only manifest.
+ *
+ * The record format inside the log belongs to the writer's dialect (named
+ * in the schema); this layer only moves bytes.
+ */
+#ifndef SVCD_H
+#define SVCD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SVCD_FORMAT_VERSION 1
+
+/*----------------------------------------------------------------------
+ * Writer
+ */
+typedef struct svcd_writer svcd_writer;
+
+typedef struct svcd_writer_opts {
+    size_t segment_bytes; /* seal when the log reaches this; 0 = default */
+    int zstd_level;       /* 0 = store raw, <0 = default (1) */
+    int max_savers;       /* saver children alive at once; 0 = default (2) */
+    int sync;             /* fdatasync each segment before renaming it */
+    int no_fork;          /* save in-process (debugging, platforms without fork) */
+} svcd_writer_opts;
+
+/* Defaults, then the environment: SVCD_SEGMENT (bytes, k/M/G suffix),
+ * SVCD_ZSTD (level, 0 = raw), SVCD_SAVERS, SVCD_SYNC, SVCD_NOFORK. */
+void svcd_writer_opts_default(svcd_writer_opts *o);
+
+/* Create (or empty) the store directory.  NULL opts = defaults + env. */
+svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts,
+                              char *err, size_t errlen);
+
+/* Write the schema: dialect name plus an opaque blob.  Once, before the
+ * first seal. */
+int svcd_writer_put_schema(svcd_writer *w, const char *dialect,
+                           const void *blob, size_t len);
+
+/* The current log buffer is [begin, limit).  Callers append at their own
+ * write pointer and call svcd_writer_grow() before passing limit. */
+char *svcd_writer_log_begin(svcd_writer *w);
+char *svcd_writer_log_limit(svcd_writer *w);
+size_t svcd_writer_segment_bytes(const svcd_writer *w);
+
+/* Make room for at least `need` more bytes after writep.  The buffer may
+ * move; returns the new write pointer (same offset). */
+char *svcd_writer_grow(svcd_writer *w, char *writep, size_t need);
+
+/* Seal [begin, writep) as the next segment, with times t_first..t_last.
+ * kf/kflen is a keyframe: the writer's state at the END of this log.  It
+ * is read by the saver child after fork, so the caller may change it as
+ * soon as this returns.  Afterwards the log restarts at log_begin(). */
+int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first,
+                     uint64_t t_last, const void *kf, size_t kflen);
+
+/* Write segment `seq` directly (no buffers, no fork).  For processes that
+ * produce segments themselves, e.g. replay workers forked from the writer's
+ * owner; they share the store but not the log buffers. */
+int svcd_writer_save_segment(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
+                             const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last);
+
+/* Number the next sealed segment `seq` (e.g. after segments written with
+ * svcd_writer_save_segment); must be above every number used so far. */
+void svcd_writer_set_seq(svcd_writer *w, uint64_t seq);
+
+/* Wait for all saver children, free everything.  Returns 0, or -1 if any
+ * segment failed to save (message in err). */
+int svcd_writer_close(svcd_writer *w, char *err, size_t errlen);
+
+/*----------------------------------------------------------------------
+ * Reader
+ */
+typedef struct svcd_store svcd_store;
+
+typedef struct svcd_seg_info {
+    uint64_t seq;
+    uint64_t t_first, t_last;
+    uint64_t log_raw, log_stored;
+    uint64_t kf_raw, kf_stored;
+    uint64_t file_bytes;
+} svcd_seg_info;
+
+svcd_store *svcd_store_open(const char *dir, char *err, size_t errlen);
+void svcd_store_close(svcd_store *s);
+
+const char *svcd_store_dialect(const svcd_store *s);
+const void *svcd_store_schema(const svcd_store *s, size_t *len);
+
+size_t svcd_store_nsegs(const svcd_store *s);
+const svcd_seg_info *svcd_store_seg(const svcd_store *s, size_t i);
+
+/* Load segment i.  *log and *kf are malloc'ed (free() them); either out
+ * pointer may be NULL to skip that block.  Returns 0 or -1 (err). */
+int svcd_store_load(svcd_store *s, size_t i, void **log, size_t *loglen,
+                    void **kf, size_t *kflen, char *err, size_t errlen);
+
+/* 0 if every segment is present, contiguous from 0, and its blocks
+ * decompress and match their hashes. */
+int svcd_store_check(svcd_store *s, char *err, size_t errlen);
+
+/*----------------------------------------------------------------------
+ * Verilator dialect ("verilator"): see svcd_vlt.h
+ */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

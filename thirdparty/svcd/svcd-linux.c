@@ -1,0 +1,11 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * The vendored libsvcd writer, where it builds: it uses fork, mmap and
+ * mremap.  Elsewhere nothing, and nvc refuses --format=svcd (wave.c). */
+#ifdef __linux__
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include "svcd_util.c"
+#include "svcd_writer.c"
+#endif

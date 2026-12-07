@@ -22,7 +22,8 @@
 
 typedef enum {
    WAVE_FORMAT_FST,
-   WAVE_FORMAT_VCD
+   WAVE_FORMAT_VCD,
+   WAVE_FORMAT_SVCD
 } wave_format_t;
 
 wave_dumper_t *wave_dumper_new(const char *file, const char *gtkw_file,

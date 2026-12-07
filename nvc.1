@@ -474,9 +474,10 @@ which allows assertion violations to be detected easily.
 Generate waveform data in format
 .Ar fmt .
 Currently supported formats are:
-.Cm fst
+.Cm fst ,
+.Cm vcd
 and
-.Cm vcd .
+.Cm svcd .
 The FST format is native to
 .Xr gtkwave 1 .  FST is preferred over VCD due its
 smaller size and better performance.  VCD is a very widely used format
@@ -485,6 +486,21 @@ poor: select this only if you must use the output with a tool that does
 not support FST.  The default format is FST if this option is not
 provided.  Note that GtkWave 3.3.79 or later is required to view the FST
 output.
+.Pp
+The
+.Cm svcd
+format (Super-VCD, Linux only) writes a directory of segments instead
+of one file: each dumped signal's raw value is recorded at every event
+and the simulation forks to compress and save each segment, so dumping
+costs the simulation much less than FST.  Delta cycles are kept.  The
+.Nm svcd
+tool of libsvcd checks a store and converts it to VCD
+.Pq Nm svcd Cm export-vcd Ar store Fl o Ar file .
+The environment variables
+.Ev SVCD_SEGMENT
+(segment size, default 128M) and
+.Ev SVCD_ZSTD
+(compression level, default 1) apply.
 .\" --gtkw
 .It Fl g , Fl \-gtkw Ns Op = Ns Ar file
 Write a

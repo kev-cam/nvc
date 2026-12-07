@@ -1288,3 +1288,4 @@ mxshort1        normal,vhpi,2040
 mxshort2        normal,vhpi,2008
 tap1            normal,vhpi,2040
 tap2            shell
+svcd1           shell
