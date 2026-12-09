@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,6 +25,16 @@ struct svcd_store {
     size_t schema_len;
     svcd_seg_info *segs;
     size_t nsegs;
+    svcd_cache cache; /* dirfd -1: none */
+    int cache_tried;
+    uint64_t map_stats[3]; /* from the cache, decompressed into it, into memory (atomic) */
+};
+
+/* A mapped (or, without a cache, loaded) segment */
+struct svcd_view {
+    void *map;
+    size_t maplen;
+    void *log_heap, *kf_heap;
 };
 
 static int svcd_seg_cmp(const void *a, const void *b)
@@ -106,34 +117,64 @@ svcd_store *svcd_store_open(const char *dir, char *err, size_t errlen)
     }
     close(fd);
 
-    int dfd = dup(s->dirfd);
-    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
-    if (!d) {
+    /* Opened here, not on first use: threads of one reader share it */
+    if (svcd_cache_reader_open(&s->cache, s->dirfd, s->dir) != 0) svcd_cache_close(&s->cache);
+    s->cache_tried = 1;
+    if (svcd_store_rescan(s) < 0) {
         svcd_seterr(err, errlen, "svcd: cannot list %s", dir);
         svcd_store_close(s);
         return NULL;
     }
-    size_t cap = 0;
+    return s;
+}
+
+int svcd_store_rescan(svcd_store *s)
+{
+    int dfd = dup(s->dirfd);
+    DIR *d = dfd >= 0 ? fdopendir(dfd) : NULL;
+    if (!d) {
+        if (dfd >= 0) close(dfd);
+        return -1;
+    }
+    size_t before = s->nsegs, n = 0, cap = 0;
+    svcd_seg_info *segs = NULL;
     struct dirent *e;
     while ((e = readdir(d))) {
         size_t l = strlen(e->d_name);
         if (l < 5 || strcmp(e->d_name + l - 4, ".seg")) continue;
         svcd_seg_info si;
-        if (svcd_scan_seg(s->dirfd, e->d_name, &si)) continue;
-        if (s->nsegs == cap) {
-            cap = cap ? cap * 2 : 64;
-            s->segs = (svcd_seg_info *)realloc(s->segs, cap * sizeof *s->segs);
+        uint64_t seq = strtoull(e->d_name, NULL, 10);
+        /* Known segments are not read again */
+        const svcd_seg_info *k = NULL;
+        if (before) {
+            size_t lo = 0, hi = before;
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                if (s->segs[mid].seq < seq) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo < before && s->segs[lo].seq == seq) k = &s->segs[lo];
         }
-        s->segs[s->nsegs++] = si;
+        if (k) si = *k;
+        else if (svcd_scan_seg(s->dirfd, e->d_name, &si)) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 64;
+            segs = (svcd_seg_info *)realloc(segs, cap * sizeof *segs);
+        }
+        segs[n++] = si;
     }
     closedir(d);
-    if (s->nsegs) qsort(s->segs, s->nsegs, sizeof *s->segs, svcd_seg_cmp);
-    return s;
+    if (n) qsort(segs, n, sizeof *segs, svcd_seg_cmp);
+    free(s->segs);
+    s->segs = segs;
+    s->nsegs = n;
+    return n > before ? (int)(n - before) : 0;
 }
 
 void svcd_store_close(svcd_store *s)
 {
     if (!s) return;
+    if (s->cache_tried) svcd_cache_close(&s->cache);
     if (s->dirfd >= 0) close(s->dirfd);
     free(s->dir);
     free(s->dialect);
@@ -154,6 +195,9 @@ const svcd_seg_info *svcd_store_seg(const svcd_store *s, size_t i)
     return i < s->nsegs ? &s->segs[i] : NULL;
 }
 
+static int svcd_load_block_into(int fd, const svcd_block_head *bh, uint64_t off, void *dst,
+                                char *err, size_t errlen, const char *name);
+
 static int svcd_load_block(int fd, const svcd_block_head *bh, uint64_t off, void **out,
                            size_t *outlen, char *err, size_t errlen, const char *name)
 {
@@ -162,6 +206,18 @@ static int svcd_load_block(int fd, const svcd_block_head *bh, uint64_t off, void
         svcd_seterr(err, errlen, "svcd: out of memory");
         return -1;
     }
+    if (svcd_load_block_into(fd, bh, off, raw, err, errlen, name)) {
+        free(raw);
+        return -1;
+    }
+    *out = raw;
+    if (outlen) *outlen = bh->raw_len;
+    return 0;
+}
+
+static int svcd_load_block_into(int fd, const svcd_block_head *bh, uint64_t off, void *raw,
+                                char *err, size_t errlen, const char *name)
+{
     if (bh->codec == SVCD_CODEC_RAW) {
         if (bh->stored_len != bh->raw_len || svcd_read_all(fd, raw, bh->raw_len, off)) goto bad;
     } else if (bh->codec == SVCD_CODEC_ZSTD) {
@@ -174,12 +230,9 @@ static int svcd_load_block(int fd, const svcd_block_head *bh, uint64_t off, void
         goto bad;
     }
     if (svcd_hash(raw, bh->raw_len) != bh->raw_hash) goto bad;
-    *out = raw;
-    if (outlen) *outlen = bh->raw_len;
     return 0;
 bad:
     svcd_seterr(err, errlen, "svcd: %s: block %u damaged or undecodable", name, bh->type);
-    free(raw);
     return -1;
 }
 
@@ -241,4 +294,193 @@ int svcd_store_check(svcd_store *s, char *err, size_t errlen)
         free(kf);
     }
     return 0;
+}
+
+/*----------------------------------------------------------------------
+ * Mapped segments, through the cache of decompressed segments
+ */
+static svcd_cache *svcd_store_cache(svcd_store *s)
+{
+    return s->cache.dirfd >= 0 ? &s->cache : NULL;
+}
+
+static void svcd_view_out(const svcd_view *v, const svcd_raw_head *h, const void **log,
+                          size_t *loglen, const void **kf, size_t *kflen)
+{
+    const char *base = (const char *)v->map;
+    if (log) *log = base + h->log_off;
+    if (loglen) *loglen = (size_t)h->committed;
+    if (kf) *kf = h->kf_len ? base + h->kf_off : NULL;
+    if (kflen) *kflen = (size_t)h->kf_len;
+}
+
+/* Decompress segment i into a new cache file and map it */
+static svcd_view *svcd_cache_fill(svcd_store *s, svcd_cache *c, size_t i, char *err,
+                                  size_t errlen)
+{
+    const svcd_seg_info *si = &s->segs[i];
+    char name[32];
+    snprintf(name, sizeof name, "%06llu.seg", (unsigned long long)si->seq);
+    int sfd = openat(s->dirfd, name, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) return NULL;
+    size_t kf_off = SVCD_RAW_HEAD + svcd_cache_page_up(si->log_raw);
+    size_t cap = kf_off - SVCD_RAW_HEAD + si->kf_raw;
+    svcd_cache_evict(c, SVCD_RAW_HEAD + cap);
+    int fd;
+    char tmpname[64];
+    char *p = (char *)svcd_cache_create(c, si->seq, cap, tmpname, &fd);
+    if (!p) {
+        close(sfd);
+        return NULL;
+    }
+    size_t maplen = SVCD_RAW_HEAD + svcd_cache_page_up(cap);
+    svcd_raw_head *h = (svcd_raw_head *)p;
+    svcd_seg_head sh;
+    int ok = svcd_read_all(sfd, &sh, sizeof sh, 0) == 0;
+    uint64_t off = sizeof sh;
+    for (uint32_t b = 0; ok && b < sh.nblocks; ++b) {
+        svcd_block_head bh;
+        if (svcd_read_all(sfd, &bh, sizeof bh, off)) {
+            ok = 0;
+            break;
+        }
+        off += sizeof bh;
+        if (bh.type == SVCD_BLK_LOG && bh.raw_len == si->log_raw)
+            ok = !svcd_load_block_into(sfd, &bh, off, p + SVCD_RAW_HEAD, err, errlen, name);
+        else if (bh.type == SVCD_BLK_KEYFRAME && bh.raw_len == si->kf_raw)
+            ok = !svcd_load_block_into(sfd, &bh, off, p + kf_off, err, errlen, name);
+        off += bh.stored_len;
+    }
+    close(sfd);
+    if (ok) {
+        h->t_first = si->t_first;
+        h->t_last = si->t_last;
+        h->committed = si->log_raw;
+        h->kf_off = kf_off;
+        h->kf_len = si->kf_raw;
+        h->from_reader = 1;
+        h->state = SVCD_RAW_DONE;
+        ok = ftruncate(fd, (off_t)(kf_off + si->kf_raw)) == 0 && svcd_cache_publish(c, tmpname, si->seq) == 0;
+    }
+    close(fd);
+    if (!ok) {
+        munmap(p, maplen);
+        unlinkat(c->dirfd, tmpname, 0);
+        return NULL;
+    }
+    svcd_view *v = (svcd_view *)calloc(1, sizeof *v);
+    if (!v) {
+        munmap(p, maplen);
+        return NULL;
+    }
+    v->map = p;
+    v->maplen = maplen;
+    return v;
+}
+
+int svcd_store_map(svcd_store *s, size_t i, const void **log, size_t *loglen, const void **kf,
+                   size_t *kflen, svcd_view **vp, char *err, size_t errlen)
+{
+    *vp = NULL;
+    if (i >= s->nsegs) {
+        svcd_seterr(err, errlen, "svcd: no segment %zu", i);
+        return -1;
+    }
+    const svcd_seg_info *si = &s->segs[i];
+    svcd_cache *c = svcd_store_cache(s);
+    if (c) {
+        size_t len;
+        void *p = svcd_cache_map(c, si->seq, &len);
+        if (p) {
+            const svcd_raw_head *h = (const svcd_raw_head *)p;
+            uint32_t st = __atomic_load_n((const uint32_t *)&h->state, __ATOMIC_ACQUIRE);
+            /* SAVING: the log is whole but the keyframe is not there yet */
+            int good = h->committed == si->log_raw
+                       && (st == SVCD_RAW_DONE ? h->kf_len == si->kf_raw
+                                               : st == SVCD_RAW_SAVING && !kf);
+            if (good && h->log_off + h->committed <= len
+                && (!h->kf_len || h->kf_off + h->kf_len <= len)) {
+                svcd_view *v = (svcd_view *)calloc(1, sizeof *v);
+                if (v) {
+                    v->map = p;
+                    v->maplen = len;
+                    svcd_view_out(v, h, log, loglen, kf, kflen);
+                    *vp = v;
+                    __atomic_add_fetch(&s->map_stats[0], 1, __ATOMIC_RELAXED);
+                    return 0;
+                }
+            }
+            munmap(p, len);
+        }
+        svcd_view *v = svcd_cache_fill(s, c, i, err, errlen);
+        if (v) {
+            svcd_view_out(v, (const svcd_raw_head *)v->map, log, loglen, kf, kflen);
+            *vp = v;
+            __atomic_add_fetch(&s->map_stats[1], 1, __ATOMIC_RELAXED);
+            return 0;
+        }
+        if (err && *err) return -1; /* damaged, not just no room */
+    }
+    /* No cache (or no room in it): read into memory */
+    svcd_view *v = (svcd_view *)calloc(1, sizeof *v);
+    if (!v) return -1;
+    if (svcd_store_load(s, i, log ? &v->log_heap : NULL, loglen, kf ? &v->kf_heap : NULL, kflen,
+                        err, errlen)) {
+        free(v);
+        return -1;
+    }
+    if (log) *log = v->log_heap;
+    if (kf) *kf = v->kf_heap;
+    *vp = v;
+    __atomic_add_fetch(&s->map_stats[2], 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+void svcd_store_map_stats(const svcd_store *s, uint64_t out[3])
+{
+    memcpy(out, s->map_stats, sizeof s->map_stats);
+}
+
+int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *log_cap,
+                        const volatile uint64_t **committed, const volatile uint32_t **state,
+                        svcd_view **vp)
+{
+    *vp = NULL;
+    svcd_cache *c = svcd_store_cache(s);
+    if (!c) return -1;
+    uint64_t next = s->nsegs ? s->segs[s->nsegs - 1].seq + 1 : 0;
+    /* The writer may have sealed a few more since the last rescan */
+    for (int k = 0; k < 8; ++k, ++next) {
+        size_t len;
+        void *p = svcd_cache_map(c, next, &len);
+        if (!p) return -1;
+        const svcd_raw_head *h = (const svcd_raw_head *)p;
+        if (h->state == SVCD_RAW_OPEN || h->state == SVCD_RAW_SAVING) {
+            svcd_view *v = (svcd_view *)calloc(1, sizeof *v);
+            if (!v) {
+                munmap(p, len);
+                return -1;
+            }
+            v->map = p;
+            v->maplen = len;
+            *seq = next;
+            *log = (const char *)p + h->log_off;
+            *log_cap = len - (size_t)h->log_off;
+            *committed = &h->committed;
+            *state = &h->state;
+            *vp = v;
+            return 0;
+        }
+        munmap(p, len);
+    }
+    return -1;
+}
+
+void svcd_view_release(svcd_view *v)
+{
+    if (!v) return;
+    if (v->map) munmap(v->map, v->maplen);
+    free(v->log_heap);
+    free(v->kf_heap);
+    free(v);
 }

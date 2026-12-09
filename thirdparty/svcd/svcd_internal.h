@@ -59,6 +59,52 @@ typedef struct svcd_seg_foot {
 
 uint64_t svcd_hash(const void *p, size_t n);
 
+/*----------------------------------------------------------------------
+ * Cache of decompressed segments (svcd_cache.c): SEQ.raw files on tmpfs
+ */
+#define SVCD_RAW_MAGIC "SVCDRAW1"
+#define SVCD_RAW_HEAD 4096 /* header page; the log starts here */
+enum { SVCD_RAW_OPEN = 1, SVCD_RAW_SAVING = 2, SVCD_RAW_DONE = 3, SVCD_RAW_FAILED = 4 };
+
+typedef struct svcd_raw_head {
+    char magic[8];
+    uint32_t version;
+    volatile uint32_t state;     /* SVCD_RAW_* */
+    uint64_t nonce;              /* the store's, from its `cache` file */
+    uint64_t seq;
+    uint64_t t_first;
+    volatile uint64_t t_last;    /* OPEN: time of the last committed step */
+    volatile uint64_t committed; /* bytes of log that are complete */
+    uint64_t log_off;            /* SVCD_RAW_HEAD */
+    uint64_t kf_off, kf_len;     /* keyframe, once DONE (kf_len may be 0) */
+    int32_t pid;                 /* the writer (or reader) that made it */
+    uint32_t from_reader;        /* decompressed by a reader */
+} svcd_raw_head;
+
+typedef struct svcd_cache {
+    int dirfd; /* -1: no cache */
+    char dir[3800];
+    uint64_t nonce;
+    uint64_t limit;
+} svcd_cache;
+
+uint64_t svcd_cache_limit(void);
+void svcd_cache_none(svcd_cache *c);
+void svcd_cache_close(svcd_cache *c);
+int svcd_cache_writer_open(svcd_cache *c, int store_dirfd, const char *store_dir);
+int svcd_cache_reader_open(svcd_cache *c, int store_dirfd, const char *store_dir);
+void svcd_cache_evict(svcd_cache *c, uint64_t need);
+size_t svcd_cache_page_up(size_t n);
+/* A new SEQ.raw with room for cap bytes after the header, mapped
+ * read-write; header filled, OPEN.  With tmpname (64 bytes) the file gets
+ * a unique temporary name, written there, for svcd_cache_publish. */
+void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, int *fdp);
+int svcd_cache_publish(svcd_cache *c, const char *tmpname, uint64_t seq);
+int svcd_cache_rename(svcd_cache *c, uint64_t from, uint64_t to);
+void svcd_cache_unlink(svcd_cache *c, uint64_t seq);
+void *svcd_cache_map(svcd_cache *c, uint64_t seq, size_t *lenp);
+
+
 /* zstd through dlopen, so programs that embed the writer need no link
  * flags.  svcd_zstd_load() is called in the parent (dlopen is not safe in
  * a child forked from a threaded process). */

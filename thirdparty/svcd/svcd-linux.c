@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include "svcd_util.c"
+#include "svcd_cache.c"
 #include "svcd_writer.c"
 #include "svcd_reader.c"
 #include "svcd_nvc.c"

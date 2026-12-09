@@ -542,17 +542,18 @@ int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const ui
         /* Start from the state at the end of the segment before: its
          * keyframe.  The last values passed on are those, so a value is
          * passed on where it changes from them, as in a whole replay. */
-        void *kf = NULL;
+        const void *kf = NULL;
         size_t kflen = 0;
-        if (svcd_store_load(s, first - 1, NULL, NULL, &kf, &kflen, err, errlen)) goto done;
+        svcd_view *v;
+        if (svcd_store_map(s, first - 1, NULL, NULL, &kf, &kflen, &v, err, errlen)) goto done;
         if (kflen != 8 + sc.state_bytes) {
-            free(kf);
+            svcd_view_release(v);
             nvc_fail(err, errlen, "replay: a keyframe has the wrong size%s", NULL);
             goto done;
         }
         memcpy(&r.now, kf, 8);
         memcpy(r.state, (const uint8_t *)kf + 8, sc.state_bytes);
-        free(kf);
+        svcd_view_release(v);
         memcpy(x.out, r.state, sc.state_bytes);
         x.sink.value = NULL;
         x.sink.all = 1;
@@ -565,11 +566,12 @@ int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const ui
     }
 
     for (size_t i = first; i < first + count; ++i) {
-        void *log = NULL;
+        const void *log = NULL;
         size_t loglen = 0;
-        if (svcd_store_load(s, i, &log, &loglen, NULL, NULL, err, errlen)) goto done;
+        svcd_view *v;
+        if (svcd_store_map(s, i, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
         int bad = nvc_run(&r, (const uint8_t *)log, loglen, err, errlen);
-        free(log);
+        svcd_view_release(v);
         if (bad) goto done;
     }
     nvc_flush_step(&r);

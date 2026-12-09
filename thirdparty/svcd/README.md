@@ -1,9 +1,9 @@
 # libsvcd (vendored)
 
 The writer half of Super-VCD (libsvcd) and what its index needs, copied
-unchanged from `libsvcd/` in kev-cam/surfer-ams at 3fbc391c:
+unchanged from `libsvcd/` in kev-cam/surfer-ams at 7f9a46c7:
 `svcd.h`, `svcd_nvc.h` (the dialect nvc writes), `svcd_index.h`,
-`svcd_internal.h`, `svcd_util.c`, `svcd_writer.c`, `svcd_index.c`, and
+`svcd_internal.h`, `svcd_util.c`, `svcd_cache.c`, `svcd_writer.c`, `svcd_index.c`, and
 `svcd_reader.c` with `svcd_nvc.c`, which the index uses for the design's
 top-level scopes.  `svcd-linux.c` is nvc's: it compiles them on Linux
 only.  GPL-3.0-or-later, as nvc.

@@ -484,8 +484,10 @@ static void svcd_end_step(rt_model_t *m, void *arg)
       return;
 
    const size_t used = wd->svcd_wp - svcd_writer_log_begin(wd->svcd);
-   if (used >= svcd_writer_segment_bytes(wd->svcd))
+   if (svcd_writer_due(wd->svcd, used))
       svcd_seal(wd, model_now(m, NULL));
+   else
+      svcd_writer_commit(wd->svcd, used, model_now(m, NULL));
 
    model_set_phase_cb(m, END_TIME_STEP, svcd_end_step, wd);
 }

@@ -501,6 +501,22 @@ The environment variables
 (segment size, default 128M) and
 .Ev SVCD_ZSTD
 (compression level, default 1) apply.
+With
+.Ev SVCD_INTERVAL
+(seconds, or milliseconds with an
+.Ql ms
+suffix) a segment is also saved when that much time has passed since
+the last one, so a viewer following the store
+.Pq Nm surfer Ar store
+stays that close to the running simulation.
+Each segment is also kept decompressed in a cache on tmpfs,
+.Pa /dev/shm/svcd- Ns Ar uid ,
+for readers to map, and a reader on the same host sees the segment
+still being written as each time step completes.
+.Ev SVCD_CACHE
+limits the cache (default a quarter of the memory;
+.Ql 0
+turns it off).
 .\" --gtkw
 .It Fl g , Fl \-gtkw Ns Op = Ns Ar file
 Write a
