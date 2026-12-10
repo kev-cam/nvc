@@ -109,6 +109,14 @@ int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const ui
                              size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
                              void *user, char *err, size_t errlen);
 
+/* The same for segment seg, the one after the last saved (see
+ * svcd_store_tail): its first len committed bytes, from the keyframe
+ * before it.  If the writer has saved it meanwhile, its saved log is
+ * used, to the same length. */
+int svcd_nvc_replay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want,
+                         size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
+                         void *user, char *err, size_t errlen);
+
 /* The VCD header in the schema (inside the store: valid while it is
  * open) and the largest FST handle in it. */
 int svcd_nvc_vcd_header(svcd_store *s, const char **text, size_t *len, uint32_t *max_handle,

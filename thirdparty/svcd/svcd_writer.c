@@ -327,6 +327,10 @@ int svcd_writer_put_schema(svcd_writer *w, const char *dialect, const void *blob
         != 0)
         return -1;
     w->have_schema = 1;
+    /* An empty manifest, so the store is one before its first segment is
+     * saved (readers, and viewers watching the manifest, follow it) */
+    int mfd = openat(w->dirfd, "manifest", O_CREAT | O_WRONLY | O_CLOEXEC, 0666);
+    if (mfd >= 0) close(mfd);
     size_t dl = strlen(dialect) < sizeof w->id.dialect ? strlen(dialect) : sizeof w->id.dialect - 1;
     memcpy(w->id.dialect, dialect, dl);
     w->id.dialect[dl] = 0;

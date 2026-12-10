@@ -488,9 +488,34 @@ int svcd_nvc_replay(svcd_store *s, const uint8_t *want, size_t nwant, svcd_nvc_t
                                     errlen);
 }
 
-int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
-                             size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
-                             void *user, char *err, size_t errlen)
+/* The log of the segment after the last saved one, to len bytes */
+static int nvc_map_tail(svcd_store *s, size_t seg, size_t len, const void **log, svcd_view **v,
+                        char *err, size_t errlen)
+{
+    size_t loglen = 0;
+    if (seg < svcd_store_nsegs(s)) {
+        if (svcd_store_map(s, seg, log, &loglen, NULL, NULL, v, err, errlen)) return -1;
+    } else {
+        uint64_t seq;
+        const volatile uint64_t *committed;
+        const volatile uint32_t *state;
+        if (svcd_store_map_open(s, &seq, log, &loglen, &committed, &state, v))
+            return nvc_fail(err, errlen, "replay: the open segment is gone%s", NULL);
+        if (seq != seg || __atomic_load_n((const uint64_t *)committed, __ATOMIC_ACQUIRE) < len) {
+            svcd_view_release(*v);
+            return nvc_fail(err, errlen, "replay: the open segment is not the one asked for%s", NULL);
+        }
+    }
+    if (loglen < len) {
+        svcd_view_release(*v);
+        return nvc_fail(err, errlen, "replay: the open segment is shorter than asked for%s", NULL);
+    }
+    return 0;
+}
+
+static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t tail_len,
+                            const uint8_t *want, size_t nwant, svcd_nvc_time_fn time,
+                            svcd_nvc_value_fn value, void *user, char *err, size_t errlen)
 {
     nvc_schema sc;
     if (nvc_parse(s, &sc, err, errlen)) return -1;
@@ -574,6 +599,14 @@ int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const ui
         svcd_view_release(v);
         if (bad) goto done;
     }
+    if (tail_len) {
+        const void *log = NULL;
+        svcd_view *v;
+        if (nvc_map_tail(s, first + count, tail_len, &log, &v, err, errlen)) goto done;
+        int bad = nvc_run(&r, (const uint8_t *)log, tail_len, err, errlen);
+        svcd_view_release(v);
+        if (bad) goto done;
+    }
     nvc_flush_step(&r);
     rc = 0;
     if (x.sink.oom) rc = nvc_fail(err, errlen, "out of memory%s", NULL);
@@ -595,6 +628,22 @@ done:
     free(x.mark);
     free(sc.vars);
     return rc;
+}
+
+int svcd_nvc_replay_segments(svcd_store *s, size_t first, size_t count, const uint8_t *want,
+                             size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
+                             void *user, char *err, size_t errlen)
+{
+    return nvc_replay_range(s, first, count, 0, want, nwant, time, value, user, err, errlen);
+}
+
+int svcd_nvc_replay_tail(svcd_store *s, size_t seg, size_t len, const uint8_t *want,
+                         size_t nwant, svcd_nvc_time_fn time, svcd_nvc_value_fn value,
+                         void *user, char *err, size_t errlen)
+{
+    if (seg > svcd_store_nsegs(s))
+        return nvc_fail(err, errlen, "replay: no such segment%s", NULL);
+    return nvc_replay_range(s, seg, 0, len, want, nwant, time, value, user, err, errlen);
 }
 
 int svcd_nvc_vcd_header(svcd_store *s, const char **text, size_t *len, uint32_t *max_handle,

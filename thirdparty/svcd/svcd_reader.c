@@ -476,6 +476,19 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
     return -1;
 }
 
+int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed)
+{
+    const void *log;
+    size_t cap;
+    const volatile uint64_t *c;
+    const volatile uint32_t *st;
+    svcd_view *v;
+    if (svcd_store_map_open(s, seq, &log, &cap, &c, &st, &v)) return -1;
+    *committed = __atomic_load_n((const uint64_t *)c, __ATOMIC_ACQUIRE);
+    svcd_view_release(v);
+    return 0;
+}
+
 void svcd_view_release(svcd_view *v)
 {
     if (!v) return;

@@ -162,6 +162,11 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
                         const volatile uint64_t **committed,
                         const volatile uint32_t **state, svcd_view **v);
 
+/* The same, for readers that want the extent only: the open segment's
+ * seq and the bytes committed in it (with acquire ordering).  -1 if
+ * there is none. */
+int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed);
+
 /* 0 if every segment is present, contiguous from 0, and its blocks
  * decompress and match their hashes. */
 int svcd_store_check(svcd_store *s, char *err, size_t errlen);
