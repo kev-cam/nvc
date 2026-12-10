@@ -352,21 +352,84 @@ static void nvc_format(nvc_sink *k, const nvc_var *var, uint32_t vi, const uint8
     if (buf != small) free(buf);
 }
 
-/* Replay: walk the records of one log.  on_time(t, delta), on_value(i). */
+/* The handles a variable's values are passed for (as nvc_format) */
+static uint32_t nvc_nhandles(const svcd_nvc_var *v)
+{
+    switch (v->fmt) {
+    case SVCD_NVC_F_REAL:
+    case SVCD_NVC_F_PHYSICAL:
+    case SVCD_NVC_F_ENUM: return 1;
+    default: return v->count;
+    }
+}
+
+/* A variable that is not recorded: the VCD unknown for each handle */
+static void nvc_format_unknown(nvc_sink *k, const nvc_var *var, uint32_t vi)
+{
+    const svcd_nvc_var *v = &var->v;
+    const uint32_t nh = nvc_nhandles(v);
+    for (uint32_t h = 0; h < nh; ++h) {
+        if (v->fmt == SVCD_NVC_F_REAL) {
+            nvc_tok_put(k, "rnan", 4);
+        } else if (v->vartype == SVCD_NVC_VT_GEN_STRING) {
+            nvc_tok_put(k, "s", 1);
+        } else {
+            const uint32_t w = v->fmt == SVCD_NVC_F_INT ? v->tsize : v->size;
+            if (w <= 1)
+                nvc_tok_put(k, "x", 1);
+            else {
+                static const char xs[] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+                nvc_tok_put(k, "b", 1);
+                for (uint32_t left = w; left;) {
+                    const uint32_t n = left < sizeof xs - 1 ? left : (uint32_t)(sizeof xs - 1);
+                    nvc_tok_put(k, xs, n);
+                    left -= n;
+                }
+            }
+        }
+        nvc_emit(k, var, vi, h);
+    }
+}
+
+/* Keyframes: 8 + state bytes, or that plus the off-bitmap */
+static size_t nvc_bitmap_bytes(const nvc_schema *sc) { return 4 * (((size_t)sc->nvars + 31) / 32); }
+
+/* 0 short, 1 with an off-bitmap, -1 neither */
+static int nvc_kf_form(const nvc_schema *sc, size_t kflen)
+{
+    if (kflen == 8 + sc->state_bytes) return 0;
+    if (kflen == 8 + sc->state_bytes + nvc_bitmap_bytes(sc)) return 1;
+    return -1;
+}
+
+/* Whether var i is off in a keyframe of form `form` */
+static int nvc_kf_off(const nvc_schema *sc, const uint8_t *kf, int form, uint32_t i)
+{
+    if (form != 1) return 0;
+    uint32_t word;
+    memcpy(&word, kf + 8 + sc->state_bytes + 4 * (size_t)(i / 32), 4);
+    return (word >> (i % 32)) & 1;
+}
+
+/* Replay: walk the records of one log.  on_time(t, delta), on_value(i),
+ * on_off(i) for an M_OFF.  off[var] (if set): not recorded now. */
 typedef struct nvc_replay {
     const nvc_schema *sc;
     uint8_t *state;
+    uint8_t *off;
     void *user;
     int (*on_time)(struct nvc_replay *r, uint64_t t, uint32_t delta);
     int (*on_value)(struct nvc_replay *r, uint32_t i);
+    int (*on_off)(struct nvc_replay *r, uint32_t i);
     int (*on_end)(struct nvc_replay *r, uint64_t t);
     uint64_t now;
-    uint64_t values, deltas;
+    uint64_t values, deltas, offs;
 } nvc_replay;
 
 static int nvc_run(nvc_replay *r, const uint8_t *p, size_t len, char *err, size_t errlen)
 {
     const uint8_t *end = p + len;
+    int timed = 0; /* a TIME record in this log so far */
     while (p < end) {
         if (end - p < 4) return nvc_fail(err, errlen, "log: truncated record%s", NULL);
         uint32_t tag;
@@ -380,6 +443,7 @@ static int nvc_run(nvc_replay *r, const uint8_t *p, size_t len, char *err, size_
             memcpy(&d, p + 8, 4);
             p += 12;
             r->deltas++;
+            timed = 1;
             if (r->on_time && r->on_time(r, t, d)) return -1;
             r->now = t;
         } else if (tag == SVCD_NVC_M_END) {
@@ -389,12 +453,23 @@ static int nvc_run(nvc_replay *r, const uint8_t *p, size_t len, char *err, size_
             p += 8;
             if (r->on_end && r->on_end(r, t)) return -1;
             r->now = t;
+        } else if (tag == SVCD_NVC_M_OFF) {
+            if (end - p < 4) return nvc_fail(err, errlen, "log: truncated M_OFF%s", NULL);
+            uint32_t v;
+            memcpy(&v, p, 4);
+            p += 4;
+            if (v >= r->sc->nvars) return nvc_fail(err, errlen, "log: M_OFF of no variable%s", NULL);
+            if (!timed) return nvc_fail(err, errlen, "log: M_OFF before a time%s", NULL);
+            r->offs++;
+            if (r->off) r->off[v] = 1;
+            if (r->on_off && r->on_off(r, v)) return -1;
         } else if (tag < r->sc->nvars) {
             const nvc_var *v = &r->sc->vars[tag];
             if ((size_t)(end - p) < v->v.vsize) return nvc_fail(err, errlen, "log: truncated value%s", NULL);
             memcpy(r->state + v->off, p, v->v.vsize);
             p += v->v.vsize;
             r->values++;
+            if (r->off) r->off[tag] = 0; /* recorded again */
             if (r->on_value && r->on_value(r, tag)) return -1;
         } else
             return nvc_fail(err, errlen, "log: bad record tag%s", NULL);
@@ -409,6 +484,7 @@ typedef struct nvc_play {
     const nvc_schema *sc;
     nvc_sink sink;
     uint8_t *out;      /* values last formatted */
+    uint8_t *out_unk;  /* per variable: last formatted as not recorded */
     uint8_t *want;     /* per variable */
     uint32_t *changed; /* variables changed in this time step, in order */
     uint8_t *mark;
@@ -416,9 +492,129 @@ typedef struct nvc_play {
     int started;       /* the first time step was passed on */
     int have_step;     /* records seen for the current time step */
     uint64_t step;     /* its time */
-    uint64_t passed;   /* last time passed on */
+    uint64_t passed;   /* last time passed on (or the keyframe's) */
+    int have_passed;   /* passed was passed on (not only the keyframe's) */
     svcd_nvc_time_fn time;
 } nvc_play;
+
+typedef struct nvc_last_time {
+    uint64_t t;
+    int any;
+} nvc_last_time;
+
+static int nvc_lt_time(nvc_replay *r, uint64_t t, uint32_t delta)
+{
+    nvc_last_time *l = (nvc_last_time *)r->user;
+    (void)delta;
+    l->t = t;
+    l->any = 1;
+    return 0;
+}
+
+/* 1 if the log of saved segment seg has a TIME record at t (its last one:
+ * times only grow), 0 if not, -1 (err) */
+static int nvc_seg_has_time(svcd_store *s, const nvc_schema *sc, size_t seg, uint64_t t,
+                            char *err, size_t errlen)
+{
+    const void *log = NULL;
+    size_t loglen = 0;
+    svcd_view *v;
+    if (svcd_store_map(s, seg, &log, &loglen, NULL, NULL, &v, err, errlen)) return -1;
+    nvc_last_time l = {0, 0};
+    nvc_replay r;
+    memset(&r, 0, sizeof r);
+    r.sc = sc;
+    r.user = &l;
+    r.on_time = nvc_lt_time;
+    r.state = (uint8_t *)calloc(sc->state_bytes + 1, 1);
+    int rc = -1;
+    if (!r.state)
+        nvc_fail(err, errlen, "out of memory%s", NULL);
+    else if (nvc_run(&r, (const uint8_t *)log, loglen, err, errlen) == 0)
+        rc = l.any && l.t == t;
+    free(r.state);
+    svcd_view_release(v);
+    return rc;
+}
+
+/* The length of the records at the start of a log that belong to time
+ * step t: from a TIME t at its start to the first TIME of another time or
+ * an END (0 if it does not start with a TIME t).  A truncated record ends
+ * it.  These continue a step t that the segment before ended with: a
+ * whole replay folds them into that step. */
+static size_t nvc_lead_len(const nvc_schema *sc, const uint8_t *p, size_t len, uint64_t t)
+{
+    size_t at = 0;
+    while (len - at >= 4) {
+        uint32_t tag;
+        memcpy(&tag, p + at, 4);
+        size_t n;
+        if (tag == SVCD_NVC_M_TIME) {
+            uint64_t tt;
+            if (len - at < 16) break;
+            memcpy(&tt, p + at + 4, 8);
+            if (tt != t) break;
+            n = 16;
+        } else if (at == 0 || tag == SVCD_NVC_M_END)
+            break;
+        else if (tag == SVCD_NVC_M_OFF)
+            n = 8;
+        else if (tag < sc->nvars)
+            n = 4 + (size_t)sc->vars[tag].v.vsize;
+        else
+            break;
+        if (len - at < n) break;
+        at += n;
+    }
+    return at;
+}
+
+/* The log of segment seg, for a look at its start: saved, or the open one
+ * (its bytes committed so far).  0, 1 if there is none (yet), -1 (err) */
+static int nvc_map_next(svcd_store *s, size_t seg, const void **log, size_t *len,
+                        svcd_view **v, char *err, size_t errlen)
+{
+    if (seg >= svcd_store_nsegs(s)) {
+        uint64_t seq;
+        size_t cap;
+        const volatile uint64_t *committed;
+        const volatile uint32_t *state;
+        if (svcd_store_map_open(s, &seq, log, &cap, &committed, &state, v) == 0) {
+            if (seq == seg) {
+                const uint64_t c = __atomic_load_n((const uint64_t *)committed, __ATOMIC_ACQUIRE);
+                *len = c < cap ? (size_t)c : cap;
+                return 0;
+            }
+            svcd_view_release(*v);
+            *v = NULL;
+            if (seq < seg) return 1;
+        }
+        /* Saved meanwhile? */
+        if (svcd_store_rescan(s) < 0 || seg >= svcd_store_nsegs(s)) return 1;
+    }
+    return svcd_store_map(s, seg, log, len, NULL, NULL, v, err, errlen) ? -1 : 0;
+}
+
+/* What a replay has passed on is the state now: the last values and
+ * unknowns, every wanted variable (with nothing passed to the caller) */
+static void nvc_resync(nvc_play *x, const nvc_replay *r)
+{
+    const nvc_schema *sc = r->sc;
+    const svcd_nvc_value_fn value = x->sink.value;
+    memcpy(x->out, r->state, sc->state_bytes);
+    x->sink.value = NULL;
+    x->sink.all = 1;
+    for (uint32_t i = 0; i < sc->nvars; ++i) {
+        if (!x->want[i]) continue;
+        x->out_unk[i] = r->off[i];
+        if (r->off[i])
+            nvc_format_unknown(&x->sink, &sc->vars[i], i);
+        else
+            nvc_format(&x->sink, &sc->vars[i], i, r->state + sc->vars[i].off);
+    }
+    x->sink.all = 0;
+    x->sink.value = value;
+}
 
 static void nvc_flush_step(nvc_replay *r)
 {
@@ -427,13 +623,25 @@ static void nvc_flush_step(nvc_replay *r)
     nvc_sink *k = &x->sink;
     if (!x->have_step) return;
 
-    if (x->time) x->time(k->user, x->step, x->started ? SVCD_NVC_STEP : SVCD_NVC_FIRST);
+    /* (a time is passed on once: a continuation of a step passed on by
+     * the replay of the segment before is not replayed here, see
+     * nvc_replay_range) */
+    const int again = x->started && x->have_passed && x->step == x->passed;
+    if (x->time && !again)
+        x->time(k->user, x->step, x->started ? SVCD_NVC_STEP : SVCD_NVC_FIRST);
     x->passed = x->step;
+    x->have_passed = 1;
     if (!x->started) {
         /* The values at the end of the first step, every variable */
         k->all = 1;
-        for (uint32_t i = 0; i < sc->nvars; ++i)
-            if (x->want[i]) nvc_format(k, &sc->vars[i], i, r->state + sc->vars[i].off);
+        for (uint32_t i = 0; i < sc->nvars; ++i) {
+            if (!x->want[i]) continue;
+            if (r->off[i]) {
+                nvc_format_unknown(k, &sc->vars[i], i);
+                x->out_unk[i] = 1;
+            } else
+                nvc_format(k, &sc->vars[i], i, r->state + sc->vars[i].off);
+        }
         k->all = 0;
         memcpy(x->out, r->state, sc->state_bytes);
         x->started = 1;
@@ -441,9 +649,16 @@ static void nvc_flush_step(nvc_replay *r)
         for (uint32_t c = 0; c < x->nchanged; ++c) {
             const uint32_t vi = x->changed[c];
             const nvc_var *v = &sc->vars[vi];
-            if (!memcmp(x->out + v->off, r->state + v->off, v->v.vsize)) continue;
+            if (r->off[vi]) {
+                if (!x->out_unk[vi]) nvc_format_unknown(k, v, vi);
+                x->out_unk[vi] = 1;
+                continue;
+            }
+            if (!x->out_unk[vi] && !memcmp(x->out + v->off, r->state + v->off, v->v.vsize))
+                continue;
             nvc_format(k, v, vi, r->state + v->off);
             memcpy(x->out + v->off, r->state + v->off, v->v.vsize);
+            x->out_unk[vi] = 0;
         }
     }
     for (uint32_t c = 0; c < x->nchanged; ++c) x->mark[x->changed[c]] = 0;
@@ -476,8 +691,10 @@ static int nvc_x_end(nvc_replay *r, uint64_t t)
     nvc_play *x = (nvc_play *)r->user;
     nvc_flush_step(r);
     /* As fst_close: the time the simulation ended */
-    if (x->time && (!x->started || x->passed != t)) x->time(x->sink.user, t, SVCD_NVC_END);
+    if (x->time && (!x->started || !x->have_passed || x->passed != t))
+        x->time(x->sink.user, t, SVCD_NVC_END);
     x->passed = t;
+    x->have_passed = 1;
     return 0;
 }
 
@@ -537,12 +754,15 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
     x.sink.value = value;
     x.sink.user = user;
     r.state = (uint8_t *)calloc(sc.state_bytes + 1, 1);
+    r.off = (uint8_t *)calloc(sc.nvars + 1, 1);
     x.out = (uint8_t *)calloc(sc.state_bytes + 1, 1);
+    x.out_unk = (uint8_t *)calloc(sc.nvars + 1, 1);
     x.want = (uint8_t *)calloc(sc.nvars + 1, 1);
     x.changed = (uint32_t *)calloc(sc.nvars + 1, 4);
     x.mark = (uint8_t *)calloc(sc.nvars + 1, 1);
     x.sink.last = (nvc_tok **)calloc(sc.nvars + 1, sizeof(nvc_tok *));
-    if (!r.state || !x.out || !x.want || !x.changed || !x.mark || !x.sink.last) {
+    if (!r.state || !r.off || !x.out || !x.out_unk || !x.want || !x.changed || !x.mark
+        || !x.sink.last) {
         nvc_fail(err, errlen, "out of memory%s", NULL);
         goto done;
     }
@@ -561,6 +781,7 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
     r.user = &x;
     r.on_time = nvc_x_time;
     r.on_value = nvc_x_value;
+    r.on_off = nvc_x_value; /* an M_OFF changes what the variable shows */
     r.on_end = nvc_x_end;
 
     if (first > 0) {
@@ -571,41 +792,86 @@ static int nvc_replay_range(svcd_store *s, size_t first, size_t count, size_t ta
         size_t kflen = 0;
         svcd_view *v;
         if (svcd_store_map(s, first - 1, NULL, NULL, &kf, &kflen, &v, err, errlen)) goto done;
-        if (kflen != 8 + sc.state_bytes) {
+        const int form = nvc_kf_form(&sc, kflen);
+        if (form < 0) {
             svcd_view_release(v);
             nvc_fail(err, errlen, "replay: a keyframe has the wrong size%s", NULL);
             goto done;
         }
         memcpy(&r.now, kf, 8);
         memcpy(r.state, (const uint8_t *)kf + 8, sc.state_bytes);
-        svcd_view_release(v);
-        memcpy(x.out, r.state, sc.state_bytes);
-        x.sink.value = NULL;
-        x.sink.all = 1;
         for (uint32_t i = 0; i < sc.nvars; ++i)
-            if (x.want[i]) nvc_format(&x.sink, &sc.vars[i], i, r.state + sc.vars[i].off);
-        x.sink.all = 0;
-        x.sink.value = value;
+            r.off[i] = (uint8_t)nvc_kf_off(&sc, (const uint8_t *)kf, form, i);
+        svcd_view_release(v);
+        nvc_resync(&x, &r);
         x.started = 1;
         x.passed = r.now;
     }
 
-    for (size_t i = first; i < first + count; ++i) {
+    /* A time step can go on in the next segment (a continuation: its log
+     * starts with a TIME of the time the segment before ended with, as
+     * after a seal and a select while paused).  The step belongs wholly
+     * to the replay it starts in, so that segment-wise replays pass on
+     * what a whole replay does: that one takes in the records of the
+     * continuation before it passes the step on (below), and the replay
+     * of the continuation segment applies them to its state without
+     * passing anything on (here). */
+    for (size_t i = first; i < first + count + (tail_len ? 1 : 0); ++i) {
         const void *log = NULL;
         size_t loglen = 0;
         svcd_view *v;
-        if (svcd_store_map(s, i, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
-        int bad = nvc_run(&r, (const uint8_t *)log, loglen, err, errlen);
+        if (i < first + count) {
+            if (svcd_store_map(s, i, &log, &loglen, NULL, NULL, &v, err, errlen)) goto done;
+        } else {
+            if (nvc_map_tail(s, i, tail_len, &log, &v, err, errlen)) goto done;
+            loglen = tail_len;
+        }
+        size_t skip = 0;
+        if (i == first && first > 0) {
+            const size_t lead = nvc_lead_len(&sc, (const uint8_t *)log, loglen, r.now);
+            const int has = lead ? nvc_seg_has_time(s, &sc, first - 1, r.now, err, errlen) : 0;
+            if (has < 0) {
+                svcd_view_release(v);
+                goto done;
+            }
+            if (has) {
+                nvc_replay quiet = r;
+                quiet.on_time = NULL;
+                quiet.on_value = NULL;
+                quiet.on_off = NULL;
+                quiet.on_end = NULL;
+                if (nvc_run(&quiet, (const uint8_t *)log, lead, err, errlen)) {
+                    svcd_view_release(v);
+                    goto done;
+                }
+                r.now = quiet.now;
+                nvc_resync(&x, &r);
+                x.have_passed = 1; /* by the replay of the segment before */
+                skip = lead;
+            }
+        }
+        int bad = nvc_run(&r, (const uint8_t *)log + skip, loglen - skip, err, errlen);
         svcd_view_release(v);
         if (bad) goto done;
     }
-    if (tail_len) {
-        const void *log = NULL;
-        svcd_view *v;
-        if (nvc_map_tail(s, first + count, tail_len, &log, &v, err, errlen)) goto done;
-        int bad = nvc_run(&r, (const uint8_t *)log, tail_len, err, errlen);
-        svcd_view_release(v);
-        if (bad) goto done;
+    if (!tail_len && count > 0 && x.have_step) {
+        /* The continuations of the last step (several if each is only
+         * that, as with seals in a row) */
+        for (size_t j = first + count;; ++j) {
+            if (j < svcd_store_nsegs(s) && svcd_store_seg(s, j)->t_first != x.step) break;
+            const void *log = NULL;
+            size_t loglen = 0;
+            svcd_view *v = NULL;
+            const int m = nvc_map_next(s, j, &log, &loglen, &v, err, errlen);
+            if (m < 0) goto done;
+            if (m) break;
+            const size_t lead = nvc_lead_len(&sc, (const uint8_t *)log, loglen, x.step);
+            const int bad = lead ? nvc_run(&r, (const uint8_t *)log, lead, err, errlen) : 0;
+            const int more = lead && lead == loglen && j < svcd_store_nsegs(s);
+            svcd_view_release(v);
+            if (bad) goto done;
+            if (!more) break;
+        }
     }
     nvc_flush_step(&r);
     rc = 0;
@@ -622,7 +888,9 @@ done:
         free(x.sink.last);
     }
     free(r.state);
+    free(r.off);
     free(x.out);
+    free(x.out_unk);
     free(x.want);
     free(x.changed);
     free(x.mark);
@@ -792,7 +1060,8 @@ int svcd_nvc_verify(svcd_store *s, char *err, size_t errlen)
     memset(&r, 0, sizeof r);
     r.sc = &sc;
     r.state = (uint8_t *)calloc(sc.state_bytes + 1, 1);
-    if (!r.state) {
+    r.off = (uint8_t *)calloc(sc.nvars + 1, 1);
+    if (!r.state || !r.off) {
         nvc_fail(err, errlen, "out of memory%s", NULL);
         goto done;
     }
@@ -803,7 +1072,8 @@ int svcd_nvc_verify(svcd_store *s, char *err, size_t errlen)
         if (svcd_store_load(s, i, &log, &loglen, &kf, &kflen, err, errlen)) goto done;
         int bad = nvc_run(&r, (const uint8_t *)log, loglen, err, errlen);
         free(log);
-        if (!bad && kflen != 8 + sc.state_bytes) {
+        const int form = nvc_kf_form(&sc, kflen);
+        if (!bad && form < 0) {
             char what[64];
             snprintf(what, sizeof what, "%zu", i);
             nvc_fail(err, errlen, "segment %s: keyframe has the wrong size", what);
@@ -820,17 +1090,26 @@ int svcd_nvc_verify(svcd_store *s, char *err, size_t errlen)
                 bad = 1;
             }
         }
-        if (!bad && memcmp((const uint8_t *)kf + 8, r.state, sc.state_bytes)) {
-            for (uint32_t k = 0; k < sc.nvars; ++k) {
-                const nvc_var *v = &sc.vars[k];
-                if (memcmp((const uint8_t *)kf + 8 + v->off, r.state + v->off, v->v.vsize)) {
-                    char what[64];
-                    snprintf(what, sizeof what, "%zu (variable %u)", i, k);
-                    nvc_fail(err, errlen, "segment %s: replay does not reach the keyframe", what);
-                    break;
-                }
+        /* The selection: the bitmap is what the log left off */
+        for (uint32_t k = 0; !bad && k < sc.nvars; ++k) {
+            if (nvc_kf_off(&sc, (const uint8_t *)kf, form, k) != r.off[k]) {
+                char what[64];
+                snprintf(what, sizeof what, "%zu (variable %u)", i, k);
+                nvc_fail(err, errlen, "segment %s: the selection does not reach the keyframe",
+                         what);
+                bad = 1;
             }
-            bad = 1;
+        }
+        /* Values: of the variables recorded */
+        for (uint32_t k = 0; !bad && k < sc.nvars; ++k) {
+            const nvc_var *v = &sc.vars[k];
+            if (!r.off[k]
+                && memcmp((const uint8_t *)kf + 8 + v->off, r.state + v->off, v->v.vsize)) {
+                char what[64];
+                snprintf(what, sizeof what, "%zu (variable %u)", i, k);
+                nvc_fail(err, errlen, "segment %s: replay does not reach the keyframe", what);
+                bad = 1;
+            }
         }
         free(kf);
         if (bad) goto done;
@@ -839,6 +1118,7 @@ int svcd_nvc_verify(svcd_store *s, char *err, size_t errlen)
 
 done:
     free(r.state);
+    free(r.off);
     free(sc.vars);
     return rc;
 }
@@ -883,6 +1163,7 @@ int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen
         size_t loglen = 0;
         if (svcd_store_load(s, i, &log, &loglen, NULL, NULL, err, errlen)) goto done;
         out->bytes += loglen;
+        if (nvc_kf_form(&sc, (size_t)svcd_store_seg(s, i)->kf_raw) == 1) out->kf_bitmaps++;
         int bad = nvc_run(&r, (const uint8_t *)log, loglen, err, errlen);
         free(log);
         if (bad) goto done;
@@ -890,11 +1171,152 @@ int svcd_nvc_count(svcd_store *s, svcd_nvc_counts *out, char *err, size_t errlen
     out->vars = sc.nvars;
     out->values = r.values;
     out->deltas = r.deltas;
+    out->offs = r.offs;
     out->steps = c.steps;
     rc = 0;
 
 done:
     free(r.state);
+    free(sc.vars);
+    return rc;
+}
+
+/*----------------------------------------------------------------------
+ * Variables of handles, and names
+ */
+int svcd_nvc_var_of_handles(svcd_store *s, uint32_t *out, size_t n, char *err, size_t errlen)
+{
+    nvc_schema sc;
+    if (nvc_parse(s, &sc, err, errlen)) return -1;
+    for (size_t h = 0; h < n; ++h) out[h] = UINT32_MAX;
+    for (uint32_t i = 0; i < sc.nvars; ++i)
+        for (uint32_t h = 0; h < sc.vars[i].v.count; ++h) {
+            const uint32_t hd = nvc_handle(&sc.vars[i], h);
+            if (hd < n) out[hd] = i;
+        }
+    free(sc.vars);
+    return 0;
+}
+
+/* The next whitespace-separated word of [*p, end): its start and length;
+ * 0 at the end */
+static size_t nvc_word(const char **p, const char *end, const char **w)
+{
+    const char *q = *p;
+    while (q < end && (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
+    const char *b = q;
+    while (q < end && !(*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r')) ++q;
+    *w = b;
+    *p = q;
+    return (size_t)(q - b);
+}
+
+static int nvc_is(const char *w, size_t n, const char *kw)
+{
+    return n == strlen(kw) && !memcmp(w, kw, n);
+}
+
+/* The handle of a VCD identifier: the inverse of nvc_vcd_id; 0 if bad */
+static uint32_t nvc_id_handle(const char *id, size_t n)
+{
+    uint64_t h = 0;
+    if (!n || n > 5) return 0;
+    for (size_t i = n; i > 0; --i) {
+        const unsigned c = (unsigned char)id[i - 1];
+        if (c < '!' || c > '~') return 0;
+        h = h * 94 + (c - '!') + 1;
+    }
+    return h > UINT32_MAX ? 0 : (uint32_t)h;
+}
+
+int svcd_nvc_names(svcd_store *s,
+                   void (*fn)(void *user, const char *path, uint32_t var, uint32_t handle),
+                   void *user, char *err, size_t errlen)
+{
+    nvc_schema sc;
+    if (nvc_parse(s, &sc, err, errlen)) return -1;
+    uint32_t maxh = 0;
+    for (uint32_t i = 0; i < sc.nvars; ++i)
+        for (uint32_t h = 0; h < sc.vars[i].v.count; ++h)
+            if (nvc_handle(&sc.vars[i], h) > maxh) maxh = nvc_handle(&sc.vars[i], h);
+    uint32_t *var_of = (uint32_t *)malloc(((size_t)maxh + 1) * sizeof *var_of);
+    size_t cap = 256, len = 0;
+    size_t *depth = NULL; /* path length at each open scope */
+    size_t ndepth = 0, capdepth = 0;
+    char *path = (char *)malloc(cap);
+    int rc = -1;
+    if (!var_of || !path) {
+        nvc_fail(err, errlen, "out of memory%s", NULL);
+        goto done;
+    }
+    for (size_t h = 0; h <= maxh; ++h) var_of[h] = UINT32_MAX;
+    for (uint32_t i = 0; i < sc.nvars; ++i)
+        for (uint32_t h = 0; h < sc.vars[i].v.count; ++h) var_of[nvc_handle(&sc.vars[i], h)] = i;
+
+    {
+        const char *p = sc.header, *end = sc.header + sc.header_len, *w;
+        size_t n;
+        while ((n = nvc_word(&p, end, &w))) {
+            const char *f[4];
+            size_t fn_[4];
+            int nf = 0;
+            if (nvc_is(w, n, "$enddefinitions")) break;
+            if (nvc_is(w, n, "$upscope")) {
+                if (ndepth) len = depth[--ndepth];
+            } else if (nvc_is(w, n, "$scope") || nvc_is(w, n, "$var")) {
+                const int is_var = w[1] == 'v';
+                const int want = is_var ? 4 : 2; /* var: type size id name; scope: type name */
+                while ((n = nvc_word(&p, end, &w)) && !nvc_is(w, n, "$end"))
+                    if (nf < want) {
+                        f[nf] = w;
+                        fn_[nf++] = n;
+                    }
+                if (nf < want) continue;
+                const char *name = f[want - 1];
+                const size_t nl = fn_[want - 1];
+                if (len + nl + 2 > cap) {
+                    while (len + nl + 2 > cap) cap *= 2;
+                    char *np = (char *)realloc(path, cap);
+                    if (!np) {
+                        nvc_fail(err, errlen, "out of memory%s", NULL);
+                        goto done;
+                    }
+                    path = np;
+                }
+                const size_t at = len;
+                if (len) path[len++] = '.';
+                memcpy(path + len, name, nl);
+                len += nl;
+                path[len] = 0;
+                if (is_var) {
+                    const uint32_t hd = nvc_id_handle(f[2], fn_[2]);
+                    if (hd && hd <= maxh && var_of[hd] != UINT32_MAX) fn(user, path, var_of[hd], hd);
+                    len = at;
+                } else {
+                    if (ndepth == capdepth) {
+                        capdepth = capdepth ? 2 * capdepth : 16;
+                        size_t *nd = (size_t *)realloc(depth, capdepth * sizeof *nd);
+                        if (!nd) {
+                            nvc_fail(err, errlen, "out of memory%s", NULL);
+                            goto done;
+                        }
+                        depth = nd;
+                    }
+                    depth[ndepth++] = at;
+                }
+                continue;
+            }
+            /* any other $keyword ... $end */
+            if (n && w[0] == '$' && !nvc_is(w, n, "$end"))
+                while ((n = nvc_word(&p, end, &w)) && !nvc_is(w, n, "$end")) {}
+        }
+    }
+    rc = 0;
+
+done:
+    free(var_of);
+    free(path);
+    free(depth);
     free(sc.vars);
     return rc;
 }

@@ -228,7 +228,11 @@ enum { SVCD_CTL_OPT_NO_ENV = 1 };
 /* After svcd_writer_put_schema, on the thread that advances time.  Creates
  * the page and STORE/ctl unless SVCD_CTL=0.  Reads SVCD_PAUSE (start, or a
  * time with a fs/ps/ns/us/ms/s suffix or in raw units) and SVCD_RECORD
- * (none; needs SELECT), unless o->flags has SVCD_CTL_OPT_NO_ENV.
+ * (none or all; none needs SELECT and the channel: without either it is
+ * a warning and every unit is recorded), unless o->flags has
+ * SVCD_CTL_OPT_NO_ENV.  With SVCD_CTL_CAP_SELECT in caps and nunits > 0,
+ * controllers may choose which of units 0..nunits-1 are recorded (see
+ * "Selecting what is recorded" below); every unit starts recorded.
  * 0 = controllable, -1 = not (the run is unaffected). */
 int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o);
 
@@ -273,9 +277,43 @@ enum { SVCD_HOLD_GO = 0, SVCD_HOLD_SEAL = 1, SVCD_HOLD_SELECT = 2, SVCD_HOLD_STO
  *   GONE   the writer was closed by another thread: touch nothing of it. */
 int svcd_writer_ctl_hold(svcd_writer *w, uint64_t t, uint64_t t_next, int (*stopped)(void *),
                          void *arg);
-const uint8_t *svcd_writer_ctl_want(const svcd_writer *w, uint32_t *nunits);
+
+/* Selecting what is recorded (writers with SVCD_CTL_CAP_SELECT; the nvc
+ * dialect's format is in svcd_nvc.h).  A unit is what the writer can
+ * switch on and off as one (nvc: a dumped variable, all its aliases).
+ *
+ * When hold returns SVCD_HOLD_SELECT (the run may be paused or running;
+ * it is at the end of step t either way):
+ *   1. want = svcd_writer_ctl_want(w, &n): bit u (want[u / 8] >> (u % 8)
+ *      & 1) says whether unit u (< n) is to be recorded from now on.  The
+ *      bitmap is the writer's own copy: valid until the next hold.
+ *   2. For each unit whose bit differs from what is recorded now:
+ *      - on: record its current value at t (and its changes after t);
+ *        a value record also turns an unrecorded variable back on in the
+ *        log.  If its stop is still pending (step 3), cancel that instead:
+ *        it was never off in the log, and its value at t is the last one.
+ *      - off: stop recording its changes, and mark it "pending": its
+ *        SVCD_NVC_M_OFF is written at the end of the NEXT step t' (after a
+ *        TIME t' record, before that step's commit or seal), since its
+ *        value is exact through t.  A run that ends before t' drops it.
+ *   3. svcd_writer_commit() through t, then svcd_writer_ctl_selected(w, t),
+ *      then svcd_writer_ctl_enter() and hold again.
+ * Keyframes: a variable whose M_OFF is in the log (not one only pending)
+ * is set in the keyframe's off-bitmap (svcd_nvc.h).  Several selections
+ * at one t: the last state wins.  The selection controllers asked for is
+ * applied at the end of the step under way, or at once while paused. */
+const uint8_t *svcd_writer_ctl_want(const svcd_writer *w, uint32_t *nunits); /* NULL: no SELECT */
+/* The selection from svcd_writer_ctl_want() is in force from step t: it
+ * becomes the page's recorded set (and t its sel_t if that set changed),
+ * and controllers waiting for it (SVCD_CTL_W_SELECTED) are woken by the
+ * next hold's publish. */
 void svcd_writer_ctl_selected(svcd_writer *w, uint64_t t);
-int svcd_writer_ctl_initially(const svcd_writer *w, uint32_t unit); /* 1 record, 0 not */
+/* What SVCD_RECORD asked for unit at the start: 1 record, 0 not (none).
+ * A writer still records every unit's value at its first step (readers
+ * know nothing before a unit's first M_OFF): with SVCD_RECORD=none the
+ * first hold returns SVCD_HOLD_SELECT with nothing wanted, so the
+ * variables are unknown from the second step on until selected. */
+int svcd_writer_ctl_initially(const svcd_writer *w, uint32_t unit);
 
 /*--- Controller half ---*/
 typedef struct svcd_ctl svcd_ctl;
@@ -308,6 +346,7 @@ typedef struct svcd_ctl_status {
     int32_t pid, by_pid;
     uint32_t by_flags;
     char host[64], dialect[16];
+    uint64_t sel_t; /* the step the recorded set last changed at; SVCD_T_UNKNOWN never */
 } svcd_ctl_status;
 void svcd_ctl_status_get(const svcd_ctl *c, svcd_ctl_status *st); /* no system call */
 uint32_t svcd_ctl_gen(const svcd_ctl *c);                         /* st_gen */
@@ -316,10 +355,20 @@ int svcd_ctl_alive(svcd_ctl *c); /* 1 alive, 0 gone (pid and its start time) */
  * argument.  *seq (may be NULL): the command's number, for svcd_ctl_wait. */
 int svcd_ctl_send(svcd_ctl *c, uint32_t cmd, uint64_t arg, uint32_t flags, uint32_t *seq);
 int svcd_ctl_seal(svcd_ctl *c, uint32_t *gen);
+/* Choose what is recorded (a writer with SVCD_CTL_CAP_SELECT and nunits >
+ * 0, else ENOTSUP): units[0..n) on (record) or off; select_all: every
+ * unit; select_masks: the bits set in on[] on and those set in off[] off
+ * (bitmaps of ceil(nunits / 8) bytes, either may be NULL), as one change.
+ * Bits are changed one by one under the lock, so controllers editing
+ * other units do not undo each other.  *gen (may be NULL): the change's
+ * number, for svcd_ctl_wait(SVCD_CTL_W_SELECTED).  EINVAL: a unit out of
+ * range. */
 int svcd_ctl_select(svcd_ctl *c, const uint32_t *units, size_t n, int on, uint32_t *gen);
 int svcd_ctl_select_all(svcd_ctl *c, int on, uint32_t *gen);
+int svcd_ctl_select_masks(svcd_ctl *c, const uint8_t *on, const uint8_t *off, uint32_t *gen);
 int svcd_ctl_wanted(const svcd_ctl *c, uint32_t unit);   /* 1/0, -1 out of range */
 int svcd_ctl_recorded(const svcd_ctl *c, uint32_t unit); /* the writer's applied set */
+uint32_t svcd_ctl_recorded_count(const svcd_ctl *c);     /* units recorded now */
 /* Wait until: ACK cmd_acked >= seq; PAUSED acked and paused; CLOSED;
  * SELECTED sel_applied >= seq; SEALED seal_acked >= seq.  0 done, 1
  * timeout, -1 closed (for CLOSED: gone) or gone, 2 (PAUSED only)

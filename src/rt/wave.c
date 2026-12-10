@@ -105,6 +105,8 @@ typedef struct _fst_data {
    unsigned       index;    // In wave_dumper_t's dumped
    unsigned       vsize;    // svcd: bytes of the signal's value
    rt_tap_t      *tap;      // svcd: the in-line receiver it is dumped by
+   bool           svcd_off;      // svcd: its M_OFF is in the log, no tap
+   bool           svcd_pending;  // svcd: no tap, its M_OFF is due
    fstHandle      handle[];
 } fst_data_t;
 
@@ -147,6 +149,9 @@ typedef struct _wave_dumper {
    uint64_t       svcd_first; // Time of the first record of the segment
    char          *svcd_hier;  // The FST file the declarations go to
    const svcd_ctl_poll *svcd_ctl;  // The control channel, NULL if none
+   data_array_t   svcd_pend;  // Selected out at a step before: M_OFF due
+   uint64_t       svcd_pend_t;  // The step they were selected out at
+   unsigned       svcd_noff;  // How many have their M_OFF in the log
 #endif
 } wave_dumper_t;
 
@@ -415,6 +420,23 @@ static inline char *svcd_put(char *wp, const void *p, size_t n)
    return wp + n;
 }
 
+// A TIME record: the records after it are in that delta cycle (16 bytes)
+static char *svcd_put_time(wave_dumper_t *wd, char *wp, uint64_t now,
+                           unsigned delta)
+{
+   const uint32_t tag = SVCD_NVC_M_TIME;
+   const uint32_t d32 = delta;
+   wp = svcd_put(wp, &tag, 4);
+   wp = svcd_put(wp, &now, 8);
+   wp = svcd_put(wp, &d32, 4);
+   if (wd->svcd_mark)
+      wd->svcd_first = now;
+   wd->svcd_now   = now;
+   wd->svcd_delta = delta;
+   wd->svcd_mark  = false;
+   return wp;
+}
+
 static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
                         const void *value, size_t size)
 {
@@ -425,18 +447,8 @@ static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
 
    char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, size + 32);
 
-   if (wd->svcd_mark || now != wd->svcd_now || delta != wd->svcd_delta) {
-      const uint32_t tag = SVCD_NVC_M_TIME;
-      const uint32_t d32 = delta;
-      wp = svcd_put(wp, &tag, 4);
-      wp = svcd_put(wp, &now, 8);
-      wp = svcd_put(wp, &d32, 4);
-      if (wd->svcd_mark)
-         wd->svcd_first = now;
-      wd->svcd_now   = now;
-      wd->svcd_delta = delta;
-      wd->svcd_mark  = false;
-   }
+   if (wd->svcd_mark || now != wd->svcd_now || delta != wd->svcd_delta)
+      wp = svcd_put_time(wd, wp, now, delta);
 
    const uint32_t tag = data->index;
    wp = svcd_put(wp, &tag, 4);
@@ -447,21 +459,38 @@ static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
    svcd_unlock(wd);
 }
 
-// The values of every dumped signal now: the keyframe of a segment
+// The values of every dumped signal now: the keyframe of a segment.
+// While some are selected out (their M_OFF in the log, not only due) it
+// ends with a bitmap of them, bit i % 32 of word i / 32 for signal i; the
+// values of those are not read
 static void *svcd_keyframe(wave_dumper_t *wd, uint64_t now, size_t *len)
 {
    size_t total = 8;
    for (int i = 0; i < wd->dumped.count; i++)
       total += wd->dumped.items[i]->vsize;
 
-   char *kf = xmalloc(total), *p = kf;
+   const size_t nwords = (wd->dumped.count + 31) / 32;
+   const size_t bmlen = wd->svcd_noff > 0 ? 4 * nwords : 0;
+
+   char *kf = xmalloc(total + bmlen), *p = kf;
    p = svcd_put(p, &now, 8);
    for (int i = 0; i < wd->dumped.count; i++) {
       fst_data_t *data = wd->dumped.items[i];
       p = svcd_put(p, signal_value(data->signal), data->vsize);
    }
 
-   *len = total;
+   if (bmlen > 0) {
+      for (size_t w = 0; w < nwords; w++) {
+         uint32_t word = 0;
+         for (int b = 0; b < 32 && w * 32 + b < wd->dumped.count; b++) {
+            if (wd->dumped.items[w * 32 + b]->svcd_off)
+               word |= UINT32_C(1) << b;
+         }
+         p = svcd_put(p, &word, 4);
+      }
+   }
+
+   *len = total + bmlen;
    return kf;
 }
 
@@ -483,6 +512,87 @@ static int svcd_stopped(void *m)
    return model_stopped(m);
 }
 
+// The signals selected out at an earlier step stop being recorded from
+// this step on: their values were exact through the step they were
+// selected out at, which is when their taps were freed
+static void svcd_flush_off(wave_dumper_t *wd, uint64_t now)
+{
+   svcd_lock(wd);
+
+   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp,
+                               16 + 8 * wd->svcd_pend.count);
+
+   if (wd->svcd_mark || now != wd->svcd_now)
+      wp = svcd_put_time(wd, wp, now, 0);
+
+   for (int i = 0; i < wd->svcd_pend.count; i++) {
+      fst_data_t *data = wd->svcd_pend.items[i];
+      const uint32_t tag = SVCD_NVC_M_OFF, var = data->index;
+      wp = svcd_put(wp, &tag, 4);
+      wp = svcd_put(wp, &var, 4);
+      data->svcd_off     = true;
+      data->svcd_pending = false;
+      wd->svcd_noff++;
+   }
+
+   wd->svcd_wp = wp;
+   ATRIM(wd->svcd_pend, 0);
+
+   svcd_unlock(wd);
+}
+
+// svcd select: record from the end of this step the signals the
+// controllers want and stop recording the others.  At END_TIME_STEP on
+// the simulation thread no tap is running.  A signal turned off loses its
+// tap now and is "pending": its M_OFF goes into the log at the end of the
+// next step (svcd_flush_off), or never if the run ends at this step
+// (svcd_close).  One turned
+// on gets a new tap, which records its value now (in the step that is
+// done: it equals the last value recorded when the M_OFF was still only
+// due, and the reader drops the repeat).  Aliases share one entry.
+static void svcd_apply_select(wave_dumper_t *wd, uint64_t now)
+{
+   uint32_t nunits = 0;
+   const uint8_t *want = svcd_writer_ctl_want(wd->svcd, &nunits);
+   if (want == NULL || nunits != wd->dumped.count)
+      fatal_trace("svcd select without a selection");
+
+   // Newest first: taps are freed from the head of the model's watch list
+   for (int i = wd->dumped.count - 1; i >= 0; i--) {
+      fst_data_t *data = wd->dumped.items[i];
+      const bool on = (want[data->index / 8] >> (data->index % 8)) & 1;
+
+      if (on && data->tap == NULL) {
+         data->svcd_pending = false;   // Dropped from svcd_pend below
+         if (data->svcd_off) {
+            data->svcd_off = false;
+            wd->svcd_noff--;
+         }
+         // Its first call records the value now (takes svcd_lock)
+         data->tap = tap_signal(wd->model, data->signal, svcd_tap_cb, data);
+      }
+      else if (!on && data->tap != NULL) {
+         tap_free(wd->model, data->tap);
+         data->tap = NULL;
+         data->svcd_pending = true;
+         APUSH(wd->svcd_pend, data);
+      }
+   }
+
+   // Those turned back on before their M_OFF was written never stopped
+   int npend = 0;
+   for (int i = 0; i < wd->svcd_pend.count; i++) {
+      if (wd->svcd_pend.items[i]->svcd_pending)
+         wd->svcd_pend.items[npend++] = wd->svcd_pend.items[i];
+   }
+   ATRIM(wd->svcd_pend, npend);
+   wd->svcd_pend_t = now;
+
+   const size_t used = wd->svcd_wp - svcd_writer_log_begin(wd->svcd);
+   svcd_writer_commit(wd->svcd, used, now);
+   svcd_writer_ctl_selected(wd->svcd, now);
+}
+
 // The store's control channel (svcd pause, step, run, seal, stop): at the
 // end of a settled time step, once it is committed or sealed, so that a
 // pause always holds a whole step.  Blocks while the run is paused; Ctrl-C
@@ -501,10 +611,13 @@ static void svcd_control(wave_dumper_t *wd, rt_model_t *m, uint64_t now)
          if (wd->svcd_wp != svcd_writer_log_begin(wd->svcd))
             svcd_seal(wd, now);
          continue;
+      case SVCD_HOLD_SELECT:
+         svcd_apply_select(wd, now);
+         continue;
       case SVCD_HOLD_STOP:
          model_stop(m);
          return;
-      default:   // GO, GONE (SELECT is not a capability nvc offers yet)
+      default:   // GO, GONE
          return;
       }
    }
@@ -517,6 +630,10 @@ static void svcd_end_step(rt_model_t *m, void *arg)
       return;
 
    const uint64_t now = model_now(m, NULL);
+
+   if (wd->svcd_pend.count > 0)
+      svcd_flush_off(wd, now);
+
    const size_t used = wd->svcd_wp - svcd_writer_log_begin(wd->svcd);
    if (svcd_writer_due(wd->svcd, used))
       svcd_seal(wd, now);
@@ -537,14 +654,23 @@ static void svcd_close(rt_model_t *m, void *arg)
 
    const uint64_t now = model_now(m, NULL);
 
+   if (wd->svcd_pend.count > 0 && now != wd->svcd_pend_t) {
+      // The run ended partway through a later step (std.env.finish in a
+      // delta, a fatal error, Ctrl-C while running), whose END_TIME_STEP
+      // never came: they may have changed in it with no tap to see it
+      svcd_flush_off(wd, now);
+   }
+   else {
+      // Selected out at this step, which was done: exact to the end
+      for (int i = 0; i < wd->svcd_pend.count; i++)
+         wd->svcd_pend.items[i]->svcd_pending = false;
+      ACLEAR(wd->svcd_pend);
+   }
+
    char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, 32);
    if (wd->svcd_mark) {
       // An empty segment would not be written: it has the time at least
-      const uint32_t tag = SVCD_NVC_M_TIME, d32 = 0;
-      wp = svcd_put(wp, &tag, 4);
-      wp = svcd_put(wp, &now, 8);
-      wp = svcd_put(wp, &d32, 4);
-      wd->svcd_first = now;
+      wp = svcd_put_time(wd, wp, now, 0);
    }
    const uint32_t tag = SVCD_NVC_M_END;
    wp = svcd_put(wp, &tag, 4);
@@ -1773,14 +1899,17 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
       svcd_put_schema(wd);
 
       // Controllable from other processes unless SVCD_CTL=0 (nvc's time
-      // unit is 1 fs; t_next comes from the event queue)
+      // unit is 1 fs; t_next comes from the event queue).  Each dumped
+      // signal can be selected in and out: with SVCD_RECORD=none the
+      // first hold selects every one out, after its value at time 0
       const svcd_ctl_opts ctl = {
          .time_mul = 1,
          .time_exp = -15,
-         .nunits   = 0,
+         .nunits   = wd->dumped.count,
          .caps     = SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP
                    | SVCD_CTL_CAP_UNTIL | SVCD_CTL_CAP_SEAL
-                   | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT,
+                   | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT
+                   | (wd->dumped.count > 0 ? SVCD_CTL_CAP_SELECT : 0),
       };
       svcd_writer_ctl_open(wd->svcd, &ctl);
       wd->svcd_ctl = svcd_writer_ctl_poll(wd->svcd);
@@ -1882,6 +2011,9 @@ void wave_dumper_free(wave_dumper_t *wd)
    for (int i = 0; i < wd->dumped.count; i++)
       free(wd->dumped.items[i]);
    ACLEAR(wd->dumped);
+#ifdef HAVE_SVCD
+   ACLEAR(wd->svcd_pend);
+#endif
 
    hash_free(wd->typecache);
    hash_free(wd->bysignal);

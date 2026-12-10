@@ -549,6 +549,12 @@ or
 is set: each worker thread keeps spinning, one core each, until the run
 goes on.
 A co-simulation pauses its analog engine with it.
+.Nm svcd Cm select Ar store Op Ar \-glob | +glob | Fl \-all | Fl \-none
+turns recording of dumped signals off and on while the run is live (a
+span not recorded reads as unknown);
+.Ev SVCD_RECORD Ns = Ns Ql none
+starts with nothing recorded.
+Only signals selected for dumping at the start can be recorded.
 .\" --gtkw
 .It Fl g , Fl \-gtkw Ns Op = Ns Ar file
 Write a

@@ -508,6 +508,7 @@ void svcd_ctl_status_get(const svcd_ctl *c, svcd_ctl_status *st)
             st->changed_ns = p->changed_ns;
             st->by_pid = p->by_pid;
             st->by_flags = p->by_flags;
+            st->sel_t = p->sel_t;
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
             if (__atomic_load_n(&p->st_seq, __ATOMIC_RELAXED) == s1) break;
         }
@@ -694,6 +695,51 @@ int svcd_ctl_select_all(svcd_ctl *c, int on, uint32_t *gen)
     svcd_ctl_end(c, s);
     if (gen) *gen = g;
     return 0;
+}
+
+int svcd_ctl_select_masks(svcd_ctl *c, const uint8_t *on, const uint8_t *off, uint32_t *gen)
+{
+    svcd_ctl_page *p = c->p;
+    if (c->ro) {
+        errno = EROFS;
+        return -1;
+    }
+    if (!(p->caps & SVCD_CTL_CAP_SELECT) || !p->nunits) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    const uint32_t nb = (p->nunits + 7) / 8;
+    const uint8_t last = (uint8_t)(p->nunits % 8 ? (1u << (p->nunits % 8)) - 1 : 0xff);
+    for (uint32_t i = 0; i < nb; ++i) {
+        const uint8_t extra = (uint8_t)(i + 1 == nb ? ~last : 0);
+        if ((on && (on[i] & extra)) || (off && (off[i] & extra))) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    uint8_t *want = (uint8_t *)p + p->sel_off;
+    uint32_t s = svcd_ctl_begin(c);
+    for (uint32_t i = 0; i < nb; ++i) {
+        uint8_t b = want[i];
+        if (off) b = (uint8_t)(b & ~off[i]);
+        if (on) b = (uint8_t)(b | on[i]);
+        want[i] = b;
+    }
+    uint32_t g = p->sel_gen + 1;
+    __atomic_store_n(&p->sel_gen, g, __ATOMIC_RELAXED);
+    svcd_ctl_end(c, s);
+    if (gen) *gen = g;
+    return 0;
+}
+
+uint32_t svcd_ctl_recorded_count(const svcd_ctl *c)
+{
+    const svcd_ctl_page *p = c->p;
+    const uint8_t *rec = (const uint8_t *)p + p->sel_off + p->sel_bytes;
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < p->nunits; ++i)
+        n += (__atomic_load_n(&rec[i / 8], __ATOMIC_RELAXED) >> (i % 8)) & 1;
+    return n;
 }
 
 int svcd_ctl_wanted(const svcd_ctl *c, uint32_t unit)

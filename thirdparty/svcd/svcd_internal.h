@@ -178,11 +178,15 @@ typedef struct svcd_ctl_page {
     int64_t changed_ns;  /* 400 */
     int32_t by_pid;      /* 408 sender of the command in force (0 none) */
     uint32_t by_flags;   /* 412 its flags */
-    uint8_t pad2[96];    /* 416..511; the rest of the 4096-byte head is zero */
+    uint64_t sel_t;      /* 416 the step the recorded set was last changed at
+                            (SVCD_T_UNKNOWN: never; 0 from writers before it) */
+    uint8_t pad2[88];    /* 424..511; the rest of the 4096-byte head is zero */
 } svcd_ctl_page;
-/* At sel_off: want[sel_bytes] (controllers: 1 = record), then
- * recorded[sel_bytes] (writer: the set applied).  Bit i = byte i/8, bit
- * i%8.  File size = 4096 + page_up(2*sel_bytes), or 4096 when nunits == 0. */
+/* At sel_off: want[sel_bytes] (controllers, under the flock and the
+ * cmd_gen seqlock: 1 = record), then recorded[sel_bytes] (writer: the set
+ * applied, written before the publish of sel_applied).  Bit i = byte i/8,
+ * bit i%8.  File size = 4096 + page_up(2*sel_bytes), or 4096 when nunits
+ * == 0. */
 
 SVCD_STATIC_ASSERT(sizeof(svcd_ctl_page) == 512, "svcd_ctl_page is 512 bytes");
 SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, host) == 128, "svcd_ctl_page.host");
@@ -193,6 +197,12 @@ SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, st_gen) == 320, "svcd_ctl_page.st_gen
 SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, t) == 352, "svcd_ctl_page.t");
 SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, changed_ns) == 400, "svcd_ctl_page.changed_ns");
 SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, by_flags) == 412, "svcd_ctl_page.by_flags");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, sel_t) == 416, "svcd_ctl_page.sel_t");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, nunits) == 40 && offsetof(svcd_ctl_page, sel_off) == 44
+                       && offsetof(svcd_ctl_page, sel_bytes) == 48
+                       && offsetof(svcd_ctl_page, sel_gen) == 220
+                       && offsetof(svcd_ctl_page, sel_applied) == 340,
+                   "svcd_ctl_page selection fields");
 
 /* The page's file size for nunits selectable variables */
 size_t svcd_ctl_page_size(uint32_t nunits);

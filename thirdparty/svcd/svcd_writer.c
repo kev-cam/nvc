@@ -85,7 +85,14 @@ struct svcd_writer {
     int sealed_this_pause, pause_published, start_said;
     uint64_t paused_ms;
     int sel_pending, seal_pending, stop_pending, close_cause;
-    uint8_t *want;
+    /* SELECT: units, bitmap bytes; want = the selection taken in (the
+     * page's want[] copied under the seqlock; want_tmp the copy being
+     * read), sel_applied the sel_gen svcd_writer_ctl_selected() put in
+     * force, at step sel_t */
+    uint32_t nunits, sel_bytes, sel_applied;
+    uint8_t *want, *want_tmp;
+    uint64_t sel_t;
+    int record_none;
     uint32_t inhold, closing; /* only through __atomic_* */
     uint32_t fork_gen;        /* svcd_fork_gen at ctl_open */
 };
@@ -654,10 +661,28 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
 static uint32_t svcd_fork_gen, svcd_fork_hooked;
 static void svcd_fork_child(void) { __atomic_add_fetch(&svcd_fork_gen, 1, __ATOMIC_RELAXED); }
 
+static int svcd_wctl_open(svcd_writer *w, const svcd_ctl_opts *o);
+
 int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
 {
-    const char *e = getenv("SVCD_CTL");
     if (w->ctl) return 0;
+    const int rc = svcd_wctl_open(w, o);
+    /* SVCD_RECORD needs the channel: without it every variable is
+     * recorded, which is not what was asked for */
+    const char *e = rc < 0 && !(o->flags & SVCD_CTL_OPT_NO_ENV) ? getenv("SVCD_RECORD") : NULL;
+    static int warned;
+    if (e && *e && strcmp(e, "all") && !warned) {
+        const char *c = getenv("SVCD_CTL");
+        warned = 1;
+        fprintf(stderr, "svcd: SVCD_RECORD=%s: no control channel%s; every variable is recorded\n",
+                e, c && !strcmp(c, "0") ? " (SVCD_CTL=0)" : "");
+    }
+    return rc;
+}
+
+static int svcd_wctl_open(svcd_writer *w, const svcd_ctl_opts *o)
+{
+    const char *e = getenv("SVCD_CTL");
     if (e && !strcmp(e, "0")) return -1;
 
     char keydir[PATH_MAX], bad[PATH_MAX];
@@ -691,7 +716,21 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
     if (!__atomic_exchange_n(&svcd_fork_hooked, 1, __ATOMIC_ACQ_REL))
         pthread_atfork(NULL, NULL, svcd_fork_child);
 
-    const size_t len = svcd_ctl_page_size(0);
+    const uint32_t nunits = (o->caps & SVCD_CTL_CAP_SELECT) ? o->nunits : 0;
+    const uint32_t sel_bytes = (uint32_t)(((uint64_t)nunits + 63) / 64 * 8);
+    uint8_t *want = NULL, *want_tmp = NULL;
+    if (nunits) {
+        want = (uint8_t *)malloc(sel_bytes);
+        want_tmp = (uint8_t *)malloc(sel_bytes);
+        if (!want || !want_tmp) {
+            free(want);
+            free(want_tmp);
+            close(kfd);
+            fprintf(stderr, "svcd: no control channel: out of memory\n");
+            return -1;
+        }
+    }
+    const size_t len = svcd_ctl_page_size(nunits);
     unlinkat(kfd, "control.tmp", 0);
     int fd = openat(kfd, "control.tmp", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
     void *map = MAP_FAILED;
@@ -706,6 +745,8 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
             unlinkat(kfd, "control.tmp", 0);
         }
         close(kfd);
+        free(want);
+        free(want_tmp);
         return -1;
     }
     svcd_ctl_page *p = (svcd_ctl_page *)map;
@@ -722,18 +763,28 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
     /* Identity */
     memcpy(p->magic, SVCD_CTL_MAGIC, 8);
     p->version = SVCD_CTL_VERSION;
-    /* SELECT is not implemented yet: no unit is selectable */
+    /* SELECT only with something to select */
     p->caps = o->caps
               & (uint32_t)(SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_UNTIL
-                           | SVCD_CTL_CAP_SEAL | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT);
+                           | SVCD_CTL_CAP_SEAL | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT
+                           | (nunits ? SVCD_CTL_CAP_SELECT : 0));
     p->nonce = nonce;
     p->pid = (int32_t)getpid();
     p->uid = (uint32_t)geteuid();
     p->time_mul = o->time_mul ? o->time_mul : 1;
     p->time_exp = o->time_exp;
-    p->nunits = 0;
+    p->nunits = nunits;
     p->sel_off = SVCD_CTL_HEAD;
-    p->sel_bytes = 0;
+    p->sel_bytes = sel_bytes;
+    p->sel_t = SVCD_T_UNKNOWN;
+    if (nunits) {
+        /* Every unit wanted and recorded (the bits past nunits stay 0) */
+        uint8_t *pw = (uint8_t *)map + SVCD_CTL_HEAD, *pr = pw + sel_bytes;
+        memset(want, 0, sel_bytes);
+        for (uint32_t u = 0; u < nunits; ++u) want[u / 8] |= (uint8_t)(1u << (u % 8));
+        memcpy(pw, want, sel_bytes);
+        memcpy(pr, want, sel_bytes);
+    }
     if (!w->bufs[w->cur].map || w->o.interval_ms) p->pflags |= SVCD_CTL_PF_SEAL_ON_PAUSE;
     p->pid_start = svcd_proc_start(p->pid);
     p->created_ns = svcd_realtime_ns();
@@ -751,6 +802,12 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
     w->poll.armed = 0;
     w->mode = SVCD_CTL_RUN;
     w->until = SVCD_T_UNKNOWN;
+    w->nunits = nunits;
+    w->sel_bytes = sel_bytes;
+    w->want = want;
+    w->want_tmp = want_tmp;
+    w->sel_seen = w->sel_applied = 0;
+    w->sel_t = SVCD_T_UNKNOWN;
 
     /* SVCD_PAUSE=start | TIME */
     const int env = !(o->flags & SVCD_CTL_OPT_NO_ENV);
@@ -773,9 +830,22 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
                     e, unit);
         }
     }
-    if (env && (e = getenv("SVCD_RECORD")) && *e)
-        fprintf(stderr, "svcd: SVCD_RECORD=%s: this writer cannot change what it records; "
-                        "ignored\n", e);
+    if (env && (e = getenv("SVCD_RECORD")) && *e && strcmp(e, "all")) {
+        if (!nunits)
+            fprintf(stderr, "svcd: SVCD_RECORD=%s: this writer cannot change what it records; "
+                            "ignored\n", e);
+        else if (strcmp(e, "none"))
+            fprintf(stderr, "svcd: SVCD_RECORD=%s is neither 'none' nor 'all'; ignored\n", e);
+        else {
+            /* Nothing wanted: the first hold returns SELECT, which turns
+             * every unit off after the first step */
+            w->record_none = 1;
+            memset(want, 0, sel_bytes);
+            memset((uint8_t *)map + SVCD_CTL_HEAD, 0, sel_bytes);
+            w->sel_pending = 1;
+            w->poll.armed = 1;
+        }
+    }
 
     /* The initial status */
     p->state = SVCD_CTL_RUNNING;
@@ -797,6 +867,11 @@ int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
         munmap(map, len);
         close(kfd);
         w->ctl = NULL;
+        free(w->want);
+        free(w->want_tmp);
+        w->want = w->want_tmp = NULL;
+        w->nunits = w->sel_bytes = 0;
+        w->sel_pending = 0;
         return -1;
     }
     return 0;
@@ -840,9 +915,9 @@ static void svcd_wctl_sync(svcd_writer *w, uint32_t state, uint32_t cause, uint6
     const uint64_t left = w->mode == SVCD_CTL_STEP ? w->budget : 0;
     const uint64_t until = svcd_wctl_until(w);
     int same = p->state == state && p->cause == cause && p->cmd_acked == w->cmd_seen
-               && p->seal_acked == w->seal_ack && p->sel_applied == w->sel_seen
-               && p->st_flags == w->st_flags && p->until == until && p->by_pid == w->by_pid
-               && p->by_flags == w->by_flags;
+               && p->seal_acked == w->seal_ack && p->sel_applied == w->sel_applied
+               && p->sel_t == w->sel_t && p->st_flags == w->st_flags && p->until == until
+               && p->by_pid == w->by_pid && p->by_flags == w->by_flags;
     if (same && state != SVCD_CTL_RUNNING)
         same = p->t == t && p->t_hold == t_hold && p->t_next == t_next && p->steps_left == left
                && p->seq == w->seq;
@@ -854,7 +929,8 @@ static void svcd_wctl_sync(svcd_writer *w, uint32_t state, uint32_t cause, uint6
     p->state = state;
     p->cause = cause;
     p->cmd_acked = w->cmd_seen;
-    p->sel_applied = w->sel_seen;
+    p->sel_applied = w->sel_applied;
+    p->sel_t = w->sel_t;
     p->seal_acked = w->seal_ack;
     p->st_flags = w->st_flags;
     p->t = t;
@@ -875,7 +951,7 @@ static void svcd_wctl_sync(svcd_writer *w, uint32_t state, uint32_t cause, uint6
 static void svcd_wctl_take(svcd_writer *w)
 {
     svcd_ctl_page *p = w->ctl;
-    uint32_t s1, cmd_seq, cmd, flags, seal_gen;
+    uint32_t s1, cmd_seq, cmd, flags, seal_gen, sel_gen;
     uint64_t arg, ctl_start;
     int32_t ctl_pid;
     for (;;) {
@@ -894,6 +970,10 @@ static void svcd_wctl_take(svcd_writer *w)
         ctl_pid = p->ctl_pid;
         ctl_start = p->ctl_start;
         seal_gen = p->seal_gen;
+        sel_gen = p->sel_gen;
+        /* want[] under the same seqlock, only when it changed */
+        if (w->nunits && sel_gen != w->sel_seen)
+            memcpy(w->want_tmp, (const uint8_t *)p + SVCD_CTL_HEAD, w->sel_bytes);
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
         if (__atomic_load_n(&p->cmd_gen, __ATOMIC_RELAXED) == s1) break;
     }
@@ -901,6 +981,13 @@ static void svcd_wctl_take(svcd_writer *w)
     if (seal_gen != w->seal_seen) {
         w->seal_seen = seal_gen;
         w->seal_pending = 1;
+    }
+    if (w->nunits && sel_gen != w->sel_seen) {
+        uint8_t *t = w->want;
+        w->want = w->want_tmp;
+        w->want_tmp = t;
+        w->sel_seen = sel_gen;
+        w->sel_pending = 1;
     }
     if (cmd_seq == w->cmd_seen) return;
     w->cmd_seen = cmd_seq;
@@ -985,6 +1072,13 @@ int svcd_writer_ctl_hold(svcd_writer *w, uint64_t t, uint64_t t_next, int (*stop
         if (__atomic_load_n(&w->closing, __ATOMIC_SEQ_CST))
             return svcd_wctl_ret(w, SVCD_HOLD_GONE);
         svcd_wctl_take(w);
+        if (w->sel_pending) {
+            /* The caller applies want[], commits through t, calls
+             * svcd_writer_ctl_selected() and holds again (at the same t:
+             * no step is counted twice) */
+            w->sel_pending = 0;
+            return svcd_wctl_ret(w, SVCD_HOLD_SELECT);
+        }
         if (w->stop_pending) {
             w->close_cause = SVCD_CTL_C_STOPPED;
             w->st_flags |= SVCD_CTL_SF_STOPPING;
@@ -1078,22 +1172,34 @@ int svcd_writer_ctl_hold(svcd_writer *w, uint64_t t, uint64_t t_next, int (*stop
 
 const uint8_t *svcd_writer_ctl_want(const svcd_writer *w, uint32_t *nunits)
 {
-    (void)w;
-    if (nunits) *nunits = 0;
-    return NULL; /* SELECT is not implemented yet */
+    if (nunits) *nunits = w->ctl ? w->nunits : 0;
+    return w->ctl && w->nunits ? w->want : NULL;
 }
 
 void svcd_writer_ctl_selected(svcd_writer *w, uint64_t t)
 {
-    (void)w;
-    (void)t;
+    svcd_ctl_page *p = w->ctl;
+    if (!p || !w->nunits) return;
+    if (__atomic_load_n(&svcd_fork_gen, __ATOMIC_RELAXED) != w->fork_gen
+        && (int32_t)getpid() != p->pid)
+        return; /* a forked copy */
+    /* The recorded set goes on the page before the publish of sel_applied
+     * (the next hold's), which controllers read with acquire ordering */
+    uint8_t *rec = (uint8_t *)p + SVCD_CTL_HEAD + w->sel_bytes;
+    int changed = 0;
+    for (uint32_t i = 0; i < w->sel_bytes; ++i)
+        if (__atomic_load_n(&rec[i], __ATOMIC_RELAXED) != w->want[i]) {
+            __atomic_store_n(&rec[i], w->want[i], __ATOMIC_RELAXED);
+            changed = 1;
+        }
+    /* (waiters wake either way; the time is that of the last change) */
+    w->sel_applied = w->sel_seen;
+    if (changed) w->sel_t = t;
 }
 
 int svcd_writer_ctl_initially(const svcd_writer *w, uint32_t unit)
 {
-    (void)w;
-    (void)unit;
-    return 1;
+    return !(w->ctl && w->record_none && unit < w->nunits);
 }
 
 /* At close, after the savers: CLOSED, wake and release a paused thread,
@@ -1188,6 +1294,8 @@ int svcd_writer_close(svcd_writer *w, char *err, size_t errlen)
     close(w->dirfd);
     w->dirfd = -1;
     if (leak) return rc; /* a thread still in hold reads w and w->bufs[] */
+    free(w->want);
+    free(w->want_tmp);
     free(w->bufs);
     free(w->dir);
     free(w);

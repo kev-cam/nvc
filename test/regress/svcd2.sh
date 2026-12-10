@@ -6,16 +6,20 @@ which nvc
 # The control channel of a --format=svcd store (thirdparty/svcd): while
 # nvc runs, STORE/ctl names a page on tmpfs through which other processes
 # pause the simulation at the end of a time step, step it, run it to a
-# time, seal the open segment or stop it (libsvcd's `svcd status`,
-# `pause`, `step`, `run`, `seal`, `stop`).  SVCD_CTL=0 turns it off;
-# SVCD_PAUSE=start pauses after time 0 has settled.
+# time, seal the open segment, stop it or choose which of the dumped
+# signals are recorded (libsvcd's `svcd status`, `pause`, `step`, `run`,
+# `seal`, `stop`, `select`).  SVCD_CTL=0 turns it off; SVCD_PAUSE=start
+# pauses after time 0 has settled; SVCD_RECORD=none records only the
+# values at time 0.
 #
 # Always checked: the channel is there while the run is and gone after
-# it, SVCD_CTL=0 has none and writes the same segments, and Ctrl-C while
-# paused ends the run at once, as without control.  With libsvcd's
-# `svcd` tool on the PATH (kev-cam/surfer-ams, libsvcd/build) the run is
-# also paused, stepped, run to a time and stopped through it, and the
-# stores are checked and exported (compared with --format=vcd when
+# it, SVCD_CTL=0 has none and writes the same segments (SVCD_RECORD=none
+# too, which needs the channel), and Ctrl-C while paused ends the run at
+# once, as without control.  With libsvcd's `svcd` tool on the PATH
+# (kev-cam/surfer-ams, libsvcd/build) the run is also paused, stepped,
+# run to a time, has signals selected out and back and is stopped
+# through it, and the stores are checked and exported (a signal not
+# recorded is unknown in the export; compared with --format=vcd when
 # wavediff is on the PATH too).
 
 case $(uname -s) in
@@ -74,9 +78,31 @@ begin
   clk <= not clk after 5 ns;
   n <= n + 1 when clk = '1' and clk'event;
 end architecture;
+
+-- Ends partway through the time step of 10 ns, in which x changed
+entity svcd2fin is
+end entity;
+
+architecture test of svcd2fin is
+  signal x : integer := 0;
+  signal y : integer := 0;
+begin
+  process is
+  begin
+    wait for 5 ns;
+    y <= 1;
+    wait for 5 ns;
+    x <= 7;
+    y <= 2;
+    wait for 0 ns;
+    wait for 0 ns;
+    std.env.finish;
+    wait;
+  end process;
+end architecture;
 VHDL
 
-nvc --std=2008 -a svcd2.vhd -e svcd2 -e svcd2run
+nvc --std=2008 -a svcd2.vhd -e svcd2 -e svcd2run -e svcd2fin
 
 run() {
   nvc --std=2008 -r --wave=$1 --format=svcd svcd2
@@ -132,6 +158,15 @@ done
 # SVCD_CTL=0 with SVCD_PAUSE=start: nothing to pause through, it runs
 SVCD_CTL=0 SVCD_PAUSE=start run off2.svcd
 [ ! -e off2.svcd/ctl ]
+
+# SVCD_RECORD=none without the channel: a warning, and every signal is
+# recorded as without it
+SVCD_CTL=0 SVCD_RECORD=none SVCD_SEGMENT=256 run off3.svcd 2> off3.log
+cat off3.log
+grep -q 'SVCD_RECORD=none: no control channel' off3.log
+for f in manifest $(cd off.svcd && ls | grep '\.seg$'); do
+  cmp off.svcd/$f off3.svcd/$f
+done
 
 # A model stopped from outside during a step (test/vhpi/svcd2.c: VHPI
 # finish at the end of the processes of time 0) is not paused after it
@@ -240,6 +275,22 @@ done
 [ $(ls ctl.svcd | grep -c '\.seg$') = 1 ]
 [ "$(field ctl.svcd state)" = paused ]
 
+# cnt and r are selected out at 100 ns: their values are exact through
+# it, so their M_OFF records go in at the next step, 105 ns.  Run to
+# 200 ns without them, then record everything again (their values at
+# 200 ns are recorded then).
+svcd select ctl.svcd -'*.cnt' -'*.r' --list > sel.out
+cat sel.out
+grep -q '^- svcd2\.cnt\[7:0\]$' sel.out
+grep -q '^- svcd2\.r$' sel.out
+grep -q '^+ svcd2\.i$' sel.out
+[ "$(field ctl.svcd recorded)" = 7/9 ]
+[ "$(field ctl.svcd state)" = paused ]
+svcd run ctl.svcd --until 200ns
+[ "$(field ctl.svcd t)" = 200000000 ]
+svcd select ctl.svcd +all
+[ "$(field ctl.svcd recorded)" = 9/9 ]
+
 svcd run ctl.svcd
 st=0
 wait $pid || st=$?
@@ -248,12 +299,129 @@ cat ctl.log
 [ $st = 0 ]
 [ ! -e ctl.svcd/ctl ]
 svcd check ctl.svcd
+svcd info ctl.svcd | grep -q '^not recorded: 2 spans'
+
+# Unknown from 105 ns (cnt bxxxxxxxx, r rnan), no change of either
+# before 200 ns, then their values
+svcd export-vcd ctl.svcd -o export.vcd
+awk '$1 == "$var" && $5 == "cnt[7:0]" { c = $4 }
+     $1 == "$var" && $5 == "r" { r = $4 }
+     /^#/ { t = substr($0, 2) + 0; next }
+     NF == 2 && ($2 == c || $2 == r) {
+       if (t == 105000000)
+         nx += ($2 == c && $1 == "bxxxxxxxx") || ($2 == r && $1 == "rnan")
+       else if (t > 105000000 && t < 200000000)
+         bad++
+       else if (t == 200000000)
+         back += ($2 == c && $1 == "b00010100") || ($2 == r && $1 == "r10")
+     }
+     END { exit !(nx == 2 && back == 2 && bad == 0) }' export.vcd
 
 if command -v wavediff >/dev/null; then
-  svcd export-vcd ctl.svcd -o export.vcd
   nvc --std=2008 -r --wave=svcd2.vcd --format=vcd svcd2
-  wavediff svcd2.vcd export.vcd
+  wavediff --end 104999999 svcd2.vcd export.vcd
+  wavediff --start 200000001 svcd2.vcd export.vcd
+  inside=$(wavediff --start 105000000 --end 199999999 svcd2.vcd \
+             export.vcd | grep -v -e 'svcd2\.cnt\[7:0\] ' -e 'svcd2\.r ' || :)
+  [ -z "$inside" ]
 fi
+
+# Selected out and back in the same pause: nothing is left out, the
+# store is what an uncontrolled run writes
+SVCD_PAUSE=start bg back.svcd back.log
+wait_ctl back.svcd $pid
+svcd wait back.svcd --paused --timeout 30
+svcd run back.svcd --until 100ns
+svcd select back.svcd -'*.cnt'
+svcd select back.svcd +'*.cnt'
+svcd run back.svcd
+st=0
+wait $pid || st=$?
+pid=
+[ $st = 0 ]
+svcd check back.svcd
+[ $(svcd info back.svcd | grep -c 'not recorded') = 0 ]
+svcd export-vcd back.svcd -o back.vcd
+if command -v wavediff >/dev/null; then
+  wavediff svcd2.vcd back.vcd
+fi
+
+# Selected out after a seal while paused and back in after another: the
+# segment after the second seal continues its time step
+SVCD_PAUSE=start bg cont.svcd cont.log
+wait_ctl cont.svcd $pid
+svcd wait cont.svcd --paused --timeout 30
+svcd run cont.svcd --until 100ns
+svcd seal cont.svcd
+svcd select cont.svcd -'*.cnt'
+svcd run cont.svcd --until 150ns
+svcd seal cont.svcd
+svcd select cont.svcd +all
+svcd run cont.svcd
+st=0
+wait $pid || st=$?
+pid=
+[ $st = 0 ]
+svcd check cont.svcd
+svcd info cont.svcd | grep -q '^not recorded: 1 span '
+svcd info cont.svcd | grep -q '^segments *3$'
+if command -v wavediff >/dev/null; then
+  svcd export-vcd cont.svcd -o cont.vcd
+  wavediff --end 104999999 svcd2.vcd cont.vcd
+  wavediff --start 150000001 svcd2.vcd cont.vcd
+fi
+
+# SVCD_RECORD=none: the values at time 0, then nothing (unknown from
+# the next step)
+SVCD_RECORD=none run none.svcd
+svcd check none.svcd
+svcd info none.svcd | grep -q '^not recorded: 9 spans'
+svcd export-vcd none.svcd -o none.vcd
+[ "$(sed -n '/^#5000000$/,$p' none.vcd | grep -c x)" -gt 0 ]
+[ "$(grep -c '^#' none.vcd)" = 3 ]
+
+# Selected out at 5 ns, and the run ends in a delta cycle of the next
+# step (std.env.finish at 10 ns + 2), whose end never comes: x changed in
+# it unseen, so it is unknown from 10 ns, not 0 to the end
+SVCD_PAUSE=start bg dfin.svcd dfin.log svcd2fin
+wait_ctl dfin.svcd $pid
+svcd wait dfin.svcd --paused --timeout 30
+svcd run dfin.svcd --until 5ns
+svcd select dfin.svcd -'*.x'
+svcd run dfin.svcd
+st=0
+wait $pid || st=$?
+pid=
+cat dfin.log
+[ $st = 0 ]
+grep -q 'FINISH called' dfin.log
+svcd check dfin.svcd
+svcd info dfin.svcd | grep -q 'time *0 \.\. 10000000$'
+svcd info dfin.svcd | grep -q '^not recorded: 1 span '
+svcd export-vcd dfin.svcd -o dfin.vcd
+cat dfin.vcd
+awk '$1 == "$var" && $5 == "x" { x = $4 }
+     /^#/ { t = substr($0, 2) + 0; next }
+     NF == 2 && $2 == x && t > 0 {
+       if (t == 10000000 && $1 ~ /^bx+$/) nx++; else bad++
+     }
+     END { exit !(nx == 1 && bad == 0) }' dfin.vcd
+
+# Selected out at the step the run then ends at (a stop while paused):
+# exact to the end, nothing left out
+SVCD_PAUSE=start bg dstop.svcd dstop.log svcd2fin
+wait_ctl dstop.svcd $pid
+svcd wait dstop.svcd --paused --timeout 30
+svcd run dstop.svcd --until 5ns
+svcd select dstop.svcd -'*.x'
+svcd stop dstop.svcd
+st=0
+wait $pid || st=$?
+pid=
+[ $st = 0 ]
+svcd check dstop.svcd
+svcd info dstop.svcd | grep -q 'time *0 \.\. 5000000$'
+[ $(svcd info dstop.svcd | grep -c 'not recorded') = 0 ]
 
 # A stop while paused ends the run gracefully: exit status 0, the store
 # closed at the time it was paused at
