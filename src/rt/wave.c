@@ -146,6 +146,7 @@ typedef struct _wave_dumper {
    unsigned       svcd_delta;
    uint64_t       svcd_first; // Time of the first record of the segment
    char          *svcd_hier;  // The FST file the declarations go to
+   const svcd_ctl_poll *svcd_ctl;  // The control channel, NULL if none
 #endif
 } wave_dumper_t;
 
@@ -477,19 +478,57 @@ static void svcd_seal(wave_dumper_t *wd, uint64_t now)
    wd->svcd_mark = true;
 }
 
+static int svcd_stopped(void *m)
+{
+   return model_stopped(m);
+}
+
+// The store's control channel (svcd pause, step, run, seal, stop): at the
+// end of a settled time step, once it is committed or sealed, so that a
+// pause always holds a whole step.  Blocks while the run is paused; Ctrl-C
+// and the co-simulation's interrupt stop the model (force_stop), which the
+// hold sees within 100 ms and then lets the run end as without control.
+static void svcd_control(wave_dumper_t *wd, rt_model_t *m, uint64_t now)
+{
+   const int64_t nt = model_next_time(m);
+   const uint64_t next =
+      (nt < 0 || nt == TIME_HIGH) ? SVCD_T_UNKNOWN : (uint64_t)nt;
+
+   for (;;) {
+      svcd_writer_ctl_enter(wd->svcd);
+      switch (svcd_writer_ctl_hold(wd->svcd, now, next, svcd_stopped, m)) {
+      case SVCD_HOLD_SEAL:
+         if (wd->svcd_wp != svcd_writer_log_begin(wd->svcd))
+            svcd_seal(wd, now);
+         continue;
+      case SVCD_HOLD_STOP:
+         model_stop(m);
+         return;
+      default:   // GO, GONE (SELECT is not a capability nvc offers yet)
+         return;
+      }
+   }
+}
+
 static void svcd_end_step(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
    if (wd->svcd == NULL)
       return;
 
+   const uint64_t now = model_now(m, NULL);
    const size_t used = wd->svcd_wp - svcd_writer_log_begin(wd->svcd);
    if (svcd_writer_due(wd->svcd, used))
-      svcd_seal(wd, model_now(m, NULL));
+      svcd_seal(wd, now);
    else
-      svcd_writer_commit(wd->svcd, used, model_now(m, NULL));
+      svcd_writer_commit(wd->svcd, used, now);
 
    model_set_phase_cb(m, END_TIME_STEP, svcd_end_step, wd);
+
+   // Not once the model has stopped (a STOP taken, std.env.finish, VHPI,
+   // Ctrl-C during the step): the run ends now, without a pause
+   if (svcd_ctl_pending(wd->svcd_ctl) && !model_stopped(m))
+      svcd_control(wd, m, now);
 }
 
 static void svcd_close(rt_model_t *m, void *arg)
@@ -519,12 +558,18 @@ static void svcd_close(rt_model_t *m, void *arg)
             "the include patterns or scopes, or none had a type that can "
             "be dumped");
 
+   // Ctrl-C while running ends the channel as Ctrl-C while paused does
+   // (a STOP or a Ctrl-C taken in while paused keeps its own cause)
+   if (model_interrupted(m))
+      svcd_writer_ctl_end_cause(wd->svcd, SVCD_CTL_C_INTERRUPTED);
+
    char err[256];
    if (svcd_writer_close(wd->svcd, err, sizeof(err)) != 0)
       fatal("waveform store: %s", err);
 
-   wd->svcd  = NULL;
-   wd->model = NULL;
+   wd->svcd     = NULL;
+   wd->svcd_ctl = NULL;
+   wd->model    = NULL;
 }
 
 static void svcd_section(text_buf_t *tb, uint32_t type, const void *p,
@@ -1726,6 +1771,20 @@ void wave_dumper_restart(wave_dumper_t *wd, rt_model_t *m, jit_t *jit)
    if (wd->svcd != NULL) {
       // The taps gave the initial values when they were attached
       svcd_put_schema(wd);
+
+      // Controllable from other processes unless SVCD_CTL=0 (nvc's time
+      // unit is 1 fs; t_next comes from the event queue)
+      const svcd_ctl_opts ctl = {
+         .time_mul = 1,
+         .time_exp = -15,
+         .nunits   = 0,
+         .caps     = SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP
+                   | SVCD_CTL_CAP_UNTIL | SVCD_CTL_CAP_SEAL
+                   | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT,
+      };
+      svcd_writer_ctl_open(wd->svcd, &ctl);
+      wd->svcd_ctl = svcd_writer_ctl_poll(wd->svcd);
+
       model_set_phase_cb(m, END_TIME_STEP, svcd_end_step, wd);
       model_set_phase_cb(m, END_OF_SIMULATION, svcd_close, wd);
       return;

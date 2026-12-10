@@ -56,6 +56,7 @@ void vhpi14_startup(void);
 void vhpi15_startup(void);
 void vhpi16_startup(void);
 void tap1_startup(void);
+void svcd2_startup(void);
 void tap2_startup(void);
 void tap3_startup(void);
 void issue744_startup(void);

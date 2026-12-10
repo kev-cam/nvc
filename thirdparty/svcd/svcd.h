@@ -171,6 +171,171 @@ int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed);
  * decompress and match their hashes. */
 int svcd_store_check(svcd_store *s, char *err, size_t errlen);
 
+/* The open segment's extent as svcd_store_tail(), plus the time of the
+ * last step committed in it (which moves on steps that add no bytes; with
+ * nothing committed yet, the end of the segment sealed before it).  The
+ * bytes of every step up to t_last are within committed; committed can
+ * already hold the next step's.  -1 if there is none. */
+int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64_t *t_last);
+
+/*----------------------------------------------------------------------
+ * Control channel: pause, step, run until, seal and stop a running
+ * writer from other processes on the same host (README, Control channel).
+ *
+ * The writer publishes a page on tmpfs (<cache key dir>/control) and names
+ * it in STORE/ctl.  Controllers write commands into the page under flock;
+ * the writer reads them lock-free at the end of each time step and never
+ * waits on a controller.  Every time on the channel is in the writer's
+ * units, time_mul x 10^time_exp seconds.
+ */
+#define SVCD_T_UNKNOWN UINT64_MAX
+
+/* Commands (svcd_ctl_send) */
+enum { SVCD_CTL_RUN = 1, SVCD_CTL_PAUSE = 2, SVCD_CTL_STEP = 3, SVCD_CTL_UNTIL = 4,
+       SVCD_CTL_STOP = 5 };
+/* Command flags: LEASE = resume when the sender exits; SEAL = seal the open
+ * log at the pause the command makes (RUN: at once) */
+enum { SVCD_CTL_F_LEASE = 1, SVCD_CTL_F_SEAL = 2 };
+/* What a writer honours */
+enum { SVCD_CTL_CAP_PAUSE = 1, SVCD_CTL_CAP_STEP = 2, SVCD_CTL_CAP_UNTIL = 4,
+       SVCD_CTL_CAP_SELECT = 8, SVCD_CTL_CAP_SEAL = 16, SVCD_CTL_CAP_STOP = 32,
+       SVCD_CTL_CAP_TNEXT = 64 };
+/* Status: state, and the cause of a pause or of the end */
+enum { SVCD_CTL_RUNNING = 1, SVCD_CTL_PAUSED = 2, SVCD_CTL_CLOSED = 3 };
+enum { SVCD_CTL_C_PAUSE = 1, SVCD_CTL_C_STEPS = 2, SVCD_CTL_C_UNTIL = 3, SVCD_CTL_C_START = 4,
+       SVCD_CTL_C_FINISHED = 5, SVCD_CTL_C_STOPPED = 6, SVCD_CTL_C_INTERRUPTED = 7,
+       SVCD_CTL_C_FAILED = 8 };
+/* Status flags: LOST = resumed because the lease holder is gone;
+ * STOPPING = a stop was taken in */
+enum { SVCD_CTL_SF_LOST = 1, SVCD_CTL_SF_STOPPING = 2 };
+/* Page flags: every pause seals once, after 500 ms (no live tail, or
+ * SVCD_INTERVAL set) */
+enum { SVCD_CTL_PF_SEAL_ON_PAUSE = 1 };
+
+/*--- Writer half ---*/
+typedef struct svcd_ctl_opts {
+    uint32_t time_mul;
+    int32_t time_exp;
+    uint32_t nunits; /* selectable variables; 0 = no SELECT */
+    uint32_t caps;   /* SVCD_CTL_CAP_* this writer honours */
+    uint32_t flags;  /* SVCD_CTL_OPT_* */
+} svcd_ctl_opts;
+/* NO_ENV: ignore SVCD_PAUSE and SVCD_RECORD (a channel opened mid-run, e.g.
+ * when deferred tracing falls back to in-process: the run was started as
+ * not controllable, so it must not stop and wait for a controller) */
+enum { SVCD_CTL_OPT_NO_ENV = 1 };
+
+/* After svcd_writer_put_schema, on the thread that advances time.  Creates
+ * the page and STORE/ctl unless SVCD_CTL=0.  Reads SVCD_PAUSE (start, or a
+ * time with a fs/ps/ns/us/ms/s suffix or in raw units) and SVCD_RECORD
+ * (none; needs SELECT), unless o->flags has SVCD_CTL_OPT_NO_ENV.
+ * 0 = controllable, -1 = not (the run is unaffected). */
+int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o);
+
+typedef struct svcd_ctl_poll {
+    const uint32_t *gen;
+    uint32_t seen;
+    uint32_t armed;
+} svcd_ctl_poll;
+/* NULL: no control */
+const svcd_ctl_poll *svcd_writer_ctl_poll(const svcd_writer *w);
+/* Once per completed step, after its commit or seal: call
+ * svcd_writer_ctl_hold() only when this is true */
+static inline int svcd_ctl_pending(const svcd_ctl_poll *p)
+{
+    return p && (p->armed | (__atomic_load_n(p->gen, __ATOMIC_RELAXED) ^ p->seen));
+}
+
+/* Mark "a thread is about to hold".  Call while holding whatever lock
+ * guards svcd_writer_close (Verilator: m_mutex); single-threaded writers
+ * call it right before hold.  hold clears it on every return. */
+void svcd_writer_ctl_enter(svcd_writer *w);
+
+/* How the run ended, when not through the channel (SVCD_CTL_C_INTERRUPTED:
+ * Ctrl-C while running; SVCD_CTL_C_STOPPED, SVCD_CTL_C_FAILED): the cause
+ * svcd_writer_close() publishes.  On the thread that advances time, before
+ * svcd_writer_close().  A cause hold has already taken (a STOP, Ctrl-C while
+ * paused) stays.  Without it the end is FINISHED (FAILED on a close error). */
+void svcd_writer_ctl_end_cause(svcd_writer *w, int cause);
+
+/* svcd_writer_ctl_hold() results */
+enum { SVCD_HOLD_GO = 0, SVCD_HOLD_SEAL = 1, SVCD_HOLD_SELECT = 2, SVCD_HOLD_STOP = 3,
+       SVCD_HOLD_GONE = 4 };
+/* Once per completed step t (and again after SEAL or SELECT), only when
+ * svcd_ctl_pending().  t_next: the next event time, SVCD_T_UNKNOWN if not
+ * known.  May block (paused); stopped(arg) is polled on every 100 ms tick
+ * while blocked.  Returns:
+ *   GO     simulate on.
+ *   SEAL   seal the open log if non-empty, (re-enter) and call hold again.
+ *   SELECT apply svcd_writer_ctl_want(), commit through t, call
+ *          svcd_writer_ctl_selected(), (re-enter) and call hold again.
+ *   STOP   a controller asked to end the run: finish gracefully.
+ *   GONE   the writer was closed by another thread: touch nothing of it. */
+int svcd_writer_ctl_hold(svcd_writer *w, uint64_t t, uint64_t t_next, int (*stopped)(void *),
+                         void *arg);
+const uint8_t *svcd_writer_ctl_want(const svcd_writer *w, uint32_t *nunits);
+void svcd_writer_ctl_selected(svcd_writer *w, uint64_t t);
+int svcd_writer_ctl_initially(const svcd_writer *w, uint32_t unit); /* 1 record, 0 not */
+
+/*--- Controller half ---*/
+typedef struct svcd_ctl svcd_ctl;
+/* svcd_ctl_open() *why */
+enum { SVCD_CTL_OK = 0, SVCD_CTL_NONE = 1, SVCD_CTL_REMOTE = 2, SVCD_CTL_GONE = 3,
+       SVCD_CTL_BAD = 4 };
+typedef struct svcd_ctl_where {
+    char host[64];
+    int32_t pid;
+    uint32_t uid;
+    uint64_t nonce;
+    char page[4096];
+} svcd_ctl_where;
+/* STORE/ctl only: 0, or -1 (errno ENOENT: none) */
+int svcd_ctl_where_of(const char *store, svcd_ctl_where *w);
+/* NULL with *why and a message in err when the run cannot be controlled
+ * from here.  A handle on another user's run is read-only. */
+svcd_ctl *svcd_ctl_open(const char *store, int *why, char *err, size_t errlen);
+/* If the command in force is this process's, leased, and the run is
+ * still on: send RUN (without lease) first */
+void svcd_ctl_close(svcd_ctl *c);
+typedef struct svcd_ctl_status {
+    uint32_t state, cause, caps, st_flags, pflags, gen, read_only, pending;
+    uint32_t time_mul;
+    int32_t time_exp;
+    uint32_t nunits, sel_applied, sel_gen;
+    uint32_t cmd_seq, cmd_acked, seal_gen, seal_acked;
+    uint64_t t, t_hold, t_next, steps_left, until, seq;
+    int64_t changed_ns;
+    int32_t pid, by_pid;
+    uint32_t by_flags;
+    char host[64], dialect[16];
+} svcd_ctl_status;
+void svcd_ctl_status_get(const svcd_ctl *c, svcd_ctl_status *st); /* no system call */
+uint32_t svcd_ctl_gen(const svcd_ctl *c);                         /* st_gen */
+int svcd_ctl_alive(svcd_ctl *c); /* 1 alive, 0 gone (pid and its start time) */
+/* 0, or -1 with errno: EROFS read-only, ENOTSUP not a cap, EINVAL bad
+ * argument.  *seq (may be NULL): the command's number, for svcd_ctl_wait. */
+int svcd_ctl_send(svcd_ctl *c, uint32_t cmd, uint64_t arg, uint32_t flags, uint32_t *seq);
+int svcd_ctl_seal(svcd_ctl *c, uint32_t *gen);
+int svcd_ctl_select(svcd_ctl *c, const uint32_t *units, size_t n, int on, uint32_t *gen);
+int svcd_ctl_select_all(svcd_ctl *c, int on, uint32_t *gen);
+int svcd_ctl_wanted(const svcd_ctl *c, uint32_t unit);   /* 1/0, -1 out of range */
+int svcd_ctl_recorded(const svcd_ctl *c, uint32_t unit); /* the writer's applied set */
+/* Wait until: ACK cmd_acked >= seq; PAUSED acked and paused; CLOSED;
+ * SELECTED sel_applied >= seq; SEALED seal_acked >= seq.  0 done, 1
+ * timeout, -1 closed (for CLOSED: gone) or gone, 2 (PAUSED only)
+ * superseded: a newer command than seq was taken in and the run is not
+ * paused (status by_pid says whose).  timeout_ms < 0: forever. */
+enum { SVCD_CTL_W_ACK = 1, SVCD_CTL_W_PAUSED = 2, SVCD_CTL_W_CLOSED = 3,
+       SVCD_CTL_W_SELECTED = 4, SVCD_CTL_W_SEALED = 5 };
+int svcd_ctl_wait(svcd_ctl *c, int what, uint32_t seq, int timeout_ms);
+/* v in units of mul x 10^exp s, in the writer's units (floor) */
+uint64_t svcd_ctl_to_units(const svcd_ctl *c, uint64_t v, uint32_t mul, int32_t exp, int *exact);
+/* "1.5us", "102ns", or a raw integer in units mul x 10^exp s: 0, -1 bad or
+ * not a whole number of units */
+int svcd_time_parse(const char *s, uint32_t mul, int32_t exp, uint64_t *out);
+/* The largest unit (s .. fs), up to 3 decimals: "102 ns", "1.204 ms" */
+void svcd_time_format(uint64_t t, uint32_t mul, int32_t exp, char *buf, size_t n);
+
 /*----------------------------------------------------------------------
  * Verilator dialect ("verilator"): see svcd_vlt.h
  */

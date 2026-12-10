@@ -517,6 +517,38 @@ still being written as each time step completes.
 limits the cache (default a quarter of the memory;
 .Ql 0
 turns it off).
+.Pp
+While the simulation runs, the store has a control channel (a page in
+the same tmpfs directory, named by the file
+.Pa ctl
+in the store, both removed at the end): from other processes on the
+same host,
+.Nm svcd Cm status , pause , step Op Ar n ,
+.Cm run Op Fl \-until Ar time ,
+.Cm seal
+and
+.Cm stop
+show, pause, step one settled time step at a time, run to a time, save
+the open segment and end the simulation at the end of a time step.
+While paused the simulation holds its state and everything up to the
+pause is visible to viewers; Ctrl-C still ends it.
+.Ev SVCD_CTL Ns = Ns Ql 0
+turns the channel off.
+.Ev SVCD_PAUSE Ns = Ns Ql start
+pauses after time 0 has settled, and
+.Ev SVCD_PAUSE Ns = Ns Ar time
+(such as
+.Ql 100ns )
+pauses there; the simulation then waits for
+.Nm svcd Cm run Ar store
+or another command.
+A paused run still costs CPU time when
+.Ev NVC_PARALLEL_PROCS
+or
+.Ev NVC_TWO_PHASE
+is set: each worker thread keeps spinning, one core each, until the run
+goes on.
+A co-simulation pauses its analog engine with it.
 .\" --gtkw
 .It Fl g , Fl \-gtkw Ns Op = Ns Ar file
 Write a

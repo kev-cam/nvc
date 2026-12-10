@@ -92,6 +92,73 @@ static int svcd_cache_dir_for(const char *store_dir, char *buf, size_t len)
     return n > 0 && (size_t)n < len ? 0 : -1;
 }
 
+int svcd_cache_key_dir(const char *store_dir, char *buf, size_t len)
+{
+    return svcd_cache_dir_for(store_dir, buf, len);
+}
+
+/* An existing directory at dirfd/name that must be ours: open it without
+ * following a link, clear group/other write.  -1, errno ENOTDIR or EPERM
+ * when it is not a directory of our own. */
+static int svcd_cache_open_owned(int dirfd, const char *name)
+{
+    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno == ELOOP) errno = ENOTDIR;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    if ((st.st_mode & 022) && fchmod(fd, st.st_mode & 07755) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int svcd_cache_mkdirs_owned(const char *store_dir, char *keydir, size_t keylen, char *bad,
+                            size_t badlen)
+{
+    char root[PATH_MAX - 64];
+    if (badlen) bad[0] = 0;
+    if (svcd_cache_root(root, sizeof root) || svcd_cache_dir_for(store_dir, keydir, keylen))
+        return -1;
+    /* Parents of the root: made if missing, not checked (they may be
+     * /dev/shm or /tmp) */
+    {
+        char p[PATH_MAX];
+        snprintf(p, sizeof p, "%s", root);
+        for (char *q = p + 1; *q; ++q) {
+            if (*q != '/') continue;
+            *q = 0;
+            if (mkdir(p, 0755) != 0 && errno != EEXIST) return -1;
+            *q = '/';
+        }
+    }
+    if (mkdir(root, 0755) == 0) chmod(root, 0755);
+    else if (errno != EEXIST) return -1;
+    int rfd = svcd_cache_open_owned(AT_FDCWD, root);
+    if (rfd < 0) {
+        if ((errno == EPERM || errno == ENOTDIR) && badlen) snprintf(bad, badlen, "%s", root);
+        return -1;
+    }
+    const char *key = strrchr(keydir, '/') + 1; /* ROOT/KEY */
+    if (mkdirat(rfd, key, 0755) == 0) fchmodat(rfd, key, 0755, 0);
+    else if (errno != EEXIST) {
+        close(rfd);
+        return -1;
+    }
+    int kfd = svcd_cache_open_owned(rfd, key);
+    if (kfd < 0 && (errno == EPERM || errno == ENOTDIR) && badlen)
+        snprintf(bad, badlen, "%s", keydir);
+    close(rfd);
+    return kfd;
+}
+
 void svcd_cache_none(svcd_cache *c)
 {
     memset(c, 0, sizeof *c);
@@ -206,6 +273,24 @@ static int svcd_cache_ent_cmp(const void *a, const void *b)
 
 static int svcd_cache_evictable(int dirfd, const char *name, const struct stat *st)
 {
+    if (!strcmp(name, "control")) {
+        /* A writer's control page (svcd_ctl.c): gone with its writer, or a
+         * minute after it closed */
+        uint8_t head[512];
+        int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return 0;
+        int ok = svcd_read_all(fd, head, sizeof head, 0) == 0;
+        close(fd);
+        if (!ok || memcmp(head, SVCD_CTL_MAGIC, 8)) return time(NULL) - st->st_mtim.tv_sec > 60;
+        int32_t pid;
+        uint32_t state;
+        uint64_t start;
+        memcpy(&pid, head + offsetof(svcd_ctl_page, pid), 4);
+        memcpy(&start, head + offsetof(svcd_ctl_page, pid_start), 8);
+        memcpy(&state, head + offsetof(svcd_ctl_page, state), 4);
+        if (pid > 0 && !svcd_pid_alive(pid, start)) return 1;
+        return state == SVCD_CTL_CLOSED && time(NULL) - st->st_mtim.tv_sec > 60;
+    }
     if (!svcd_cache_is_raw(name)) {
         /* A reader's half-made file: gone once it is a minute old */
         return strstr(name, ".tmp") && time(NULL) - st->st_mtim.tv_sec > 60;
@@ -311,7 +396,8 @@ size_t svcd_cache_page_up(size_t n)
     return (n + SVCD_RAW_HEAD - 1) & ~(size_t)(SVCD_RAW_HEAD - 1);
 }
 
-void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, int *fdp)
+void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, uint64_t t_last, char *tmpname,
+                        int *fdp)
 {
     /* Readers' files are made under a name of their own (threads of one
      * reader may fill the same segment at once) and renamed when whole */
@@ -343,6 +429,7 @@ void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, 
     h->version = SVCD_FORMAT_VERSION;
     h->nonce = c->nonce;
     h->seq = seq;
+    h->t_last = t_last;
     h->log_off = SVCD_RAW_HEAD;
     h->pid = (int32_t)getpid();
     h->state = SVCD_RAW_OPEN;

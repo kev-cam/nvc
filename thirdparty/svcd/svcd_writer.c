@@ -19,6 +19,8 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -60,6 +62,32 @@ struct svcd_writer {
     svcd_index *ix; /* NULL: no index */
     uint64_t last_seal_ms; /* CLOCK_MONOTONIC_COARSE, for interval_ms */
     svcd_cache cache;      /* dirfd -1: buffers are anonymous and reused */
+    uint64_t t_end;        /* time of the last seal (the END at close) */
+
+    /* Control channel (svcd_ctl.c); ctl NULL: none */
+    svcd_ctl_page *ctl;
+    size_t ctl_len;
+    int ctl_dirfd;          /* the key dir holding `control` */
+    uint64_t ctl_ino;       /* the page's inode, so close unlinks only ours */
+    uint64_t ctl_nonce;
+    svcd_ctl_poll poll;
+    uint32_t zero;          /* poll.gen of a disarmed (forked) copy */
+    uint32_t cmd_seen, sel_seen, seal_seen, seal_ack;
+    int mode;               /* SVCD_CTL_RUN, STEP or UNTIL */
+    uint64_t budget, until;
+    int paused, cause, fresh, have_last;
+    uint64_t last_t;
+    int32_t lease_pid;      /* 0: the command in force is not leased */
+    uint64_t lease_start;
+    int32_t by_pid;
+    uint32_t by_flags;
+    uint32_t st_flags;
+    int sealed_this_pause, pause_published, start_said;
+    uint64_t paused_ms;
+    int sel_pending, seal_pending, stop_pending, close_cause;
+    uint8_t *want;
+    uint32_t inhold, closing; /* only through __atomic_* */
+    uint32_t fork_gen;        /* svcd_fork_gen at ctl_open */
 };
 
 static uint64_t svcd_now_ms(void)
@@ -135,6 +163,7 @@ static void svcd_clear_dir(int dirfd)
         int ours = !strcmp(n, "schema") || !strcmp(n, "schema.tmp") || !strcmp(n, "manifest")
                    || !strcmp(n, "ident") || !strcmp(n, "ident.tmp")
                    || !strcmp(n, "cache") || !strcmp(n, "cache.tmp")
+                   || !strcmp(n, "ctl") || !strcmp(n, "ctl.tmp")
                    || (l > 4 && !strcmp(n + l - 4, ".seg"))
                    || (l > 8 && !strcmp(n + l - 8, ".seg.tmp"));
         if (ours) unlinkat(dirfd, n, 0);
@@ -168,15 +197,17 @@ static char *svcd_map(size_t cap)
 }
 
 /* A log buffer for segment seq: a cache file if there is a cache, else
- * anonymous shared memory.  Returns 0 or -1. */
-static int svcd_buf_new(svcd_writer *w, svcd_buf *b, uint64_t seq)
+ * anonymous shared memory.  t: the time reached so far (the last seal's
+ * t_last), the raw header's t_last until the first commit, so tail_at
+ * gives it with 0 bytes committed.  Returns 0 or -1. */
+static int svcd_buf_new(svcd_writer *w, svcd_buf *b, uint64_t seq, uint64_t t)
 {
     b->map = NULL;
     b->fd = -1;
     if (w->cache.dirfd >= 0) {
         svcd_cache_evict(&w->cache, SVCD_RAW_HEAD + b->cap);
         int fd;
-        char *p = (char *)svcd_cache_create(&w->cache, seq, b->cap, NULL, &fd);
+        char *p = (char *)svcd_cache_create(&w->cache, seq, b->cap, t, NULL, &fd);
         if (p) {
             b->map = p;
             b->maplen = SVCD_RAW_HEAD + svcd_cache_page_up(b->cap);
@@ -279,7 +310,7 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
         w->bufs[i].cap = svcd_cache_page_up(w->o.segment_bytes + ((size_t)16 << 20));
         w->bufs[i].fd = -1;
     }
-    if (svcd_buf_new(w, &w->bufs[0], 0) != 0) {
+    if (svcd_buf_new(w, &w->bufs[0], 0, 0) != 0) {
         svcd_seterr(err, errlen, "svcd: cannot map %zu bytes", w->bufs[0].cap);
         goto fail;
     }
@@ -351,8 +382,10 @@ void svcd_writer_commit(svcd_writer *w, size_t used, uint64_t t)
     svcd_buf *b = &w->bufs[w->cur];
     if (!b->map) return;
     svcd_raw_head *h = (svcd_raw_head *)b->map;
-    h->t_last = t;
+    /* committed before t_last, both release: a reader that sees t_last
+     * (read first, acquire) has the bytes of every step up to it */
     __atomic_store_n((uint64_t *)&h->committed, (uint64_t)used, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)&h->t_last, t, __ATOMIC_RELEASE);
 }
 
 int svcd_writer_due(svcd_writer *w, size_t used)
@@ -538,6 +571,7 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
     int i = w->cur;
     svcd_buf *b = &w->bufs[i];
     size_t len = (size_t)(writep - b->base);
+    w->t_end = t_last;
     if (len == 0) return 0;
     if (w->o.interval_ms) w->last_seal_ms = svcd_now_ms();
     uint64_t seq = w->seq++;
@@ -548,8 +582,8 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
         svcd_raw_head *h = (svcd_raw_head *)b->map;
         h->seq = b->file_seq;
         h->t_first = t_first;
-        h->t_last = t_last;
         __atomic_store_n((uint64_t *)&h->committed, (uint64_t)len, __ATOMIC_RELEASE);
+        __atomic_store_n((uint64_t *)&h->t_last, t_last, __ATOMIC_RELEASE);
         __atomic_store_n((uint32_t *)&h->state, (uint32_t)SVCD_RAW_SAVING, __ATOMIC_RELEASE);
     }
 
@@ -602,12 +636,521 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
 
     svcd_buf *nb = &w->bufs[next];
     if (!nb->base) {
-        if (svcd_buf_new(w, nb, w->seq) != 0) {
+        if (svcd_buf_new(w, nb, w->seq, t_last) != 0) {
             fprintf(stderr, "svcd: cannot map %zu bytes\n", nb->cap);
             abort();
         }
     }
     w->cur = next;
+    return 0;
+}
+
+/*----------------------------------------------------------------------
+ * Control channel, writer half (README, Control channel; svcd_ctl.c has
+ * the page helpers and the controllers' side)
+ */
+/* Bumped in every child forked after a writer took a control page, so
+ * hold detects a forked copy without a getpid() system call per step */
+static uint32_t svcd_fork_gen, svcd_fork_hooked;
+static void svcd_fork_child(void) { __atomic_add_fetch(&svcd_fork_gen, 1, __ATOMIC_RELAXED); }
+
+int svcd_writer_ctl_open(svcd_writer *w, const svcd_ctl_opts *o)
+{
+    const char *e = getenv("SVCD_CTL");
+    if (w->ctl) return 0;
+    if (e && !strcmp(e, "0")) return -1;
+
+    char keydir[PATH_MAX], bad[PATH_MAX];
+    int kfd = svcd_cache_mkdirs_owned(w->dir, keydir, sizeof keydir, bad, sizeof bad);
+    if (kfd < 0) {
+        static int warned;
+        if (!warned) {
+            warned = 1;
+            if (bad[0])
+                fprintf(stderr, "svcd: no control channel: %s is not a directory of your own\n",
+                        bad);
+            else
+                fprintf(stderr, "svcd: no control channel: cannot make its directory (%s)\n",
+                        strerror(errno));
+        }
+        return -1;
+    }
+
+    /* The pointer must name the page absolutely (a relative
+     * SVCD_CACHE_DIR would make it unreadable from anywhere else) */
+    if (keydir[0] != '/') {
+        char absdir[PATH_MAX];
+        if (!realpath(keydir, absdir) || strlen(absdir) >= sizeof keydir) {
+            fprintf(stderr, "svcd: no control channel: cannot resolve %s (%s)\n", keydir,
+                    strerror(errno));
+            close(kfd);
+            return -1;
+        }
+        memcpy(keydir, absdir, strlen(absdir) + 1);
+    }
+    if (!__atomic_exchange_n(&svcd_fork_hooked, 1, __ATOMIC_ACQ_REL))
+        pthread_atfork(NULL, NULL, svcd_fork_child);
+
+    const size_t len = svcd_ctl_page_size(0);
+    unlinkat(kfd, "control.tmp", 0);
+    int fd = openat(kfd, "control.tmp", O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
+    void *map = MAP_FAILED;
+    struct stat st;
+    if (fd >= 0 && fchmod(fd, 0644) == 0 && ftruncate(fd, (off_t)len) == 0 && fstat(fd, &st) == 0)
+        map = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        fprintf(stderr, "svcd: no control channel: cannot create %s/control.tmp (%s)\n", keydir,
+                strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+            unlinkat(kfd, "control.tmp", 0);
+        }
+        close(kfd);
+        return -1;
+    }
+    svcd_ctl_page *p = (svcd_ctl_page *)map;
+
+    uint64_t nonce = w->cache.dirfd >= 0 ? w->cache.nonce : 0;
+    if (!nonce) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t seed[4] = {(uint64_t)ts.tv_sec, (uint64_t)ts.tv_nsec, (uint64_t)getpid(),
+                            (uint64_t)(uintptr_t)w};
+        nonce = svcd_hash(seed, sizeof seed) | 1;
+    }
+
+    /* Identity */
+    memcpy(p->magic, SVCD_CTL_MAGIC, 8);
+    p->version = SVCD_CTL_VERSION;
+    /* SELECT is not implemented yet: no unit is selectable */
+    p->caps = o->caps
+              & (uint32_t)(SVCD_CTL_CAP_PAUSE | SVCD_CTL_CAP_STEP | SVCD_CTL_CAP_UNTIL
+                           | SVCD_CTL_CAP_SEAL | SVCD_CTL_CAP_STOP | SVCD_CTL_CAP_TNEXT);
+    p->nonce = nonce;
+    p->pid = (int32_t)getpid();
+    p->uid = (uint32_t)geteuid();
+    p->time_mul = o->time_mul ? o->time_mul : 1;
+    p->time_exp = o->time_exp;
+    p->nunits = 0;
+    p->sel_off = SVCD_CTL_HEAD;
+    p->sel_bytes = 0;
+    if (!w->bufs[w->cur].map || w->o.interval_ms) p->pflags |= SVCD_CTL_PF_SEAL_ON_PAUSE;
+    p->pid_start = svcd_proc_start(p->pid);
+    p->created_ns = svcd_realtime_ns();
+    memcpy(p->dialect, w->id.dialect, strnlen(w->id.dialect, sizeof p->dialect - 1));
+    gethostname(p->host, sizeof p->host - 1);
+
+    w->ctl = p;
+    w->ctl_len = len;
+    w->ctl_dirfd = kfd;
+    w->ctl_ino = (uint64_t)st.st_ino;
+    w->ctl_nonce = nonce;
+    w->fork_gen = __atomic_load_n(&svcd_fork_gen, __ATOMIC_RELAXED);
+    w->poll.gen = &p->cmd_gen;
+    w->poll.seen = 0;
+    w->poll.armed = 0;
+    w->mode = SVCD_CTL_RUN;
+    w->until = SVCD_T_UNKNOWN;
+
+    /* SVCD_PAUSE=start | TIME */
+    const int env = !(o->flags & SVCD_CTL_OPT_NO_ENV);
+    if (env && (e = getenv("SVCD_PAUSE")) && *e) {
+        uint64_t t;
+        if (!strcmp(e, "start")) {
+            w->paused = 1;
+            w->cause = SVCD_CTL_C_START;
+            w->poll.armed = 1;
+        } else if (svcd_time_parse(e, p->time_mul, p->time_exp, &t) == 0) {
+            w->mode = SVCD_CTL_UNTIL;
+            w->until = t;
+            w->poll.armed = 1;
+        } else {
+            char unit[32];
+            svcd_time_format(1, p->time_mul, p->time_exp, unit, sizeof unit);
+            fprintf(stderr,
+                    "svcd: SVCD_PAUSE=%s is neither 'start' nor a whole number of %s units; "
+                    "ignored\n",
+                    e, unit);
+        }
+    }
+    if (env && (e = getenv("SVCD_RECORD")) && *e)
+        fprintf(stderr, "svcd: SVCD_RECORD=%s: this writer cannot change what it records; "
+                        "ignored\n", e);
+
+    /* The initial status */
+    p->state = SVCD_CTL_RUNNING;
+    p->t_next = SVCD_T_UNKNOWN;
+    p->until = w->mode == SVCD_CTL_UNTIL ? w->until : SVCD_T_UNKNOWN;
+    p->seq = w->seq;
+    p->changed_ns = p->created_ns;
+
+    int ok = renameat(kfd, "control.tmp", kfd, "control") == 0;
+    close(fd);
+    char page[PATH_MAX + 16];
+    snprintf(page, sizeof page, "%s/control", keydir);
+    if (ok) ok = svcd_ctl_write_pointer(w->dirfd, nonce, p->pid, p->uid, page) == 0;
+    if (!ok) {
+        fprintf(stderr, "svcd: no control channel: cannot publish %s (%s)\n", page,
+                strerror(errno));
+        unlinkat(kfd, "control.tmp", 0);
+        unlinkat(kfd, "control", 0);
+        munmap(map, len);
+        close(kfd);
+        w->ctl = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+const svcd_ctl_poll *svcd_writer_ctl_poll(const svcd_writer *w)
+{
+    return w->ctl ? &w->poll : NULL;
+}
+
+void svcd_writer_ctl_enter(svcd_writer *w)
+{
+    if (w->ctl) __atomic_store_n(&w->inhold, 1, __ATOMIC_SEQ_CST);
+}
+
+void svcd_writer_ctl_end_cause(svcd_writer *w, int cause)
+{
+    if (!w->close_cause) w->close_cause = cause;
+}
+
+/* hold's every return: after this store the writer may be freed */
+static int svcd_wctl_ret(svcd_writer *w, int r)
+{
+    __atomic_store_n(&w->inhold, 0, __ATOMIC_SEQ_CST);
+    return r;
+}
+
+static uint64_t svcd_wctl_until(const svcd_writer *w)
+{
+    if (w->mode == SVCD_CTL_UNTIL || (w->paused && w->cause == SVCD_CTL_C_UNTIL)) return w->until;
+    return SVCD_T_UNKNOWN;
+}
+
+/* Publish the status if it differs from what is on the page.  While
+ * running, the time alone (and steps_left) is not a change: no publish
+ * per step. */
+static void svcd_wctl_sync(svcd_writer *w, uint32_t state, uint32_t cause, uint64_t t,
+                           uint64_t t_hold, uint64_t t_next)
+{
+    svcd_ctl_page *p = w->ctl;
+    const uint64_t left = w->mode == SVCD_CTL_STEP ? w->budget : 0;
+    const uint64_t until = svcd_wctl_until(w);
+    int same = p->state == state && p->cause == cause && p->cmd_acked == w->cmd_seen
+               && p->seal_acked == w->seal_ack && p->sel_applied == w->sel_seen
+               && p->st_flags == w->st_flags && p->until == until && p->by_pid == w->by_pid
+               && p->by_flags == w->by_flags;
+    if (same && state != SVCD_CTL_RUNNING)
+        same = p->t == t && p->t_hold == t_hold && p->t_next == t_next && p->steps_left == left
+               && p->seq == w->seq;
+    if (same) return;
+    const int changed = p->state != state || p->cause != cause;
+    const uint32_t s = p->st_seq;
+    __atomic_store_n(&p->st_seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    p->state = state;
+    p->cause = cause;
+    p->cmd_acked = w->cmd_seen;
+    p->sel_applied = w->sel_seen;
+    p->seal_acked = w->seal_ack;
+    p->st_flags = w->st_flags;
+    p->t = t;
+    p->t_hold = t_hold;
+    p->t_next = t_next;
+    p->steps_left = left;
+    p->until = until;
+    p->seq = w->seq;
+    if (changed) p->changed_ns = svcd_realtime_ns();
+    p->by_pid = w->by_pid;
+    p->by_flags = w->by_flags;
+    __atomic_store_n(&p->st_seq, s + 2, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&p->st_gen, 1, __ATOMIC_RELEASE);
+    svcd_futex_wake(&p->st_gen);
+}
+
+/* Take in what controllers wrote since the last look (seqlock on cmd_gen) */
+static void svcd_wctl_take(svcd_writer *w)
+{
+    svcd_ctl_page *p = w->ctl;
+    uint32_t s1, cmd_seq, cmd, flags, seal_gen;
+    uint64_t arg, ctl_start;
+    int32_t ctl_pid;
+    for (;;) {
+        s1 = __atomic_load_n(&p->cmd_gen, __ATOMIC_ACQUIRE);
+        if (s1 == w->poll.seen) return;
+        if (s1 & 1) {
+            /* being written, or a controller died writing: wait for it to
+             * move (the next controller repairs it) */
+            w->poll.seen = s1;
+            return;
+        }
+        cmd_seq = p->cmd_seq;
+        cmd = p->cmd;
+        flags = p->cmd_flags;
+        arg = p->arg;
+        ctl_pid = p->ctl_pid;
+        ctl_start = p->ctl_start;
+        seal_gen = p->seal_gen;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&p->cmd_gen, __ATOMIC_RELAXED) == s1) break;
+    }
+    w->poll.seen = s1;
+    if (seal_gen != w->seal_seen) {
+        w->seal_seen = seal_gen;
+        w->seal_pending = 1;
+    }
+    if (cmd_seq == w->cmd_seen) return;
+    w->cmd_seen = cmd_seq;
+    w->by_pid = ctl_pid;
+    w->by_flags = flags;
+    w->lease_pid = (flags & SVCD_CTL_F_LEASE) ? ctl_pid : 0;
+    w->lease_start = (flags & SVCD_CTL_F_LEASE) ? ctl_start : 0;
+    w->st_flags &= ~(uint32_t)SVCD_CTL_SF_LOST;
+    w->sealed_this_pause = 0;
+    switch (cmd) {
+    case SVCD_CTL_RUN:
+        w->mode = SVCD_CTL_RUN;
+        w->paused = 0;
+        if (flags & SVCD_CTL_F_SEAL) w->seal_pending = 1;
+        break;
+    case SVCD_CTL_PAUSE:
+        /* While paused (any cause): an acked no-op; cause, t_hold and
+         * until stay as they are */
+        if (!(p->caps & SVCD_CTL_CAP_PAUSE) || w->paused) break;
+        w->mode = SVCD_CTL_RUN;
+        w->paused = 1;
+        w->cause = SVCD_CTL_C_PAUSE;
+        break;
+    case SVCD_CTL_STEP:
+        if (!(p->caps & SVCD_CTL_CAP_STEP) || !arg) break;
+        w->mode = SVCD_CTL_STEP;
+        w->budget = arg;
+        w->paused = 0;
+        w->fresh = 1; /* the step in progress does not count */
+        break;
+    case SVCD_CTL_UNTIL:
+        if (!(p->caps & SVCD_CTL_CAP_UNTIL)) break;
+        w->mode = SVCD_CTL_UNTIL;
+        w->until = arg;
+        w->paused = 0;
+        break;
+    case SVCD_CTL_STOP:
+        if (p->caps & SVCD_CTL_CAP_STOP) w->stop_pending = 1;
+        break;
+    default:
+        break;
+    }
+}
+
+static void svcd_wctl_lost(svcd_writer *w)
+{
+    fprintf(stderr, "svcd: the viewer that set this (pid %ld) is gone; running on\n",
+            (long)w->lease_pid);
+    w->lease_pid = 0;
+    w->mode = SVCD_CTL_RUN;
+    w->paused = 0;
+    w->st_flags |= SVCD_CTL_SF_LOST;
+}
+
+/* A STEP or UNTIL reached its end: pause, unless its sender held a lease
+ * and is gone */
+static void svcd_wctl_pause_by(svcd_writer *w, int cause)
+{
+    if (w->lease_pid && !svcd_pid_alive(w->lease_pid, w->lease_start)) {
+        svcd_wctl_lost(w);
+        return;
+    }
+    w->paused = 1;
+    w->cause = cause;
+    w->mode = SVCD_CTL_RUN;
+}
+
+int svcd_writer_ctl_hold(svcd_writer *w, uint64_t t, uint64_t t_next, int (*stopped)(void *),
+                         void *arg)
+{
+    svcd_ctl_page *p = w->ctl;
+    if (!p) return svcd_wctl_ret(w, SVCD_HOLD_GO);
+    if (__atomic_load_n(&svcd_fork_gen, __ATOMIC_RELAXED) != w->fork_gen
+        && (int32_t)getpid() != p->pid) {
+        /* A forked copy (a saver, NVC_FORK_AT): never act on the page */
+        w->poll.gen = &w->zero;
+        w->poll.seen = 0;
+        w->poll.armed = 0;
+        return svcd_wctl_ret(w, SVCD_HOLD_GO);
+    }
+    for (;;) {
+        if (__atomic_load_n(&w->closing, __ATOMIC_SEQ_CST))
+            return svcd_wctl_ret(w, SVCD_HOLD_GONE);
+        svcd_wctl_take(w);
+        if (w->stop_pending) {
+            w->close_cause = SVCD_CTL_C_STOPPED;
+            w->st_flags |= SVCD_CTL_SF_STOPPING;
+            w->paused = 0;
+            w->poll.armed = 1; /* STOP again at every step until the run ends */
+            svcd_wctl_sync(w, SVCD_CTL_RUNNING, 0, t, t, t_next);
+            return svcd_wctl_ret(w, SVCD_HOLD_STOP);
+        }
+        if (w->seal_pending) {
+            w->seal_pending = 0;
+            w->seal_ack = w->seal_seen; /* published with the next status */
+            return svcd_wctl_ret(w, SVCD_HOLD_SEAL);
+        }
+
+        /* Budgets: a step counts once, however often hold is called for it */
+        if (!w->have_last || t != w->last_t) {
+            w->last_t = t;
+            w->have_last = 1;
+            if (w->mode == SVCD_CTL_STEP && !w->paused && !w->fresh && --w->budget == 0)
+                svcd_wctl_pause_by(w, SVCD_CTL_C_STEPS);
+        }
+        /* A condition, not a count: also when it is taken in at this t */
+        if (w->mode == SVCD_CTL_UNTIL && !w->paused
+            && (t_next != SVCD_T_UNKNOWN ? t_next > w->until : t >= w->until))
+            svcd_wctl_pause_by(w, SVCD_CTL_C_UNTIL);
+        w->fresh = 0;
+
+        if (!w->paused) {
+            w->poll.armed = w->mode != SVCD_CTL_RUN;
+            w->sealed_this_pause = 0;
+            w->pause_published = 0;
+            svcd_wctl_sync(w, SVCD_CTL_RUNNING, 0, t, t, t_next);
+            return svcd_wctl_ret(w, SVCD_HOLD_GO);
+        }
+
+        /* Paused at t */
+        uint64_t t_hold = t;
+        if (w->cause == SVCD_CTL_C_UNTIL && t <= w->until && t_next != SVCD_T_UNKNOWN
+            && t_next > w->until)
+            t_hold = w->until; /* nothing happens before t_next */
+        if (!w->pause_published) {
+            w->pause_published = 1;
+            w->paused_ms = svcd_now_ms();
+            if (w->cause == SVCD_CTL_C_START && !w->start_said) {
+                w->start_said = 1;
+                fprintf(stderr, "svcd: %s: paused at the start (svcd run %s)\n", w->id.path,
+                        w->id.path);
+            }
+        }
+        svcd_wctl_sync(w, SVCD_CTL_PAUSED, (uint32_t)w->cause, t, t_hold, t_next);
+
+        /* Seal on pause: at once for an explicit --seal; lazily, after
+         * 500 ms, for readers that see only sealed segments */
+        if (!w->bufs[w->cur].map && !(p->pflags & SVCD_CTL_PF_SEAL_ON_PAUSE))
+            __atomic_or_fetch(&p->pflags, (uint32_t)SVCD_CTL_PF_SEAL_ON_PAUSE, __ATOMIC_RELAXED);
+        if (!w->sealed_this_pause
+            && ((w->by_flags & SVCD_CTL_F_SEAL)
+                || ((p->pflags & SVCD_CTL_PF_SEAL_ON_PAUSE)
+                    && svcd_now_ms() - w->paused_ms >= 500))) {
+            w->sealed_this_pause = 1;
+            return svcd_wctl_ret(w, SVCD_HOLD_SEAL);
+        }
+
+        svcd_futex_wait(&p->cmd_gen, w->poll.seen, 100);
+        if (__atomic_load_n(&w->closing, __ATOMIC_SEQ_CST))
+            return svcd_wctl_ret(w, SVCD_HOLD_GONE);
+        const int stop_now = stopped && stopped(arg);
+        if (__atomic_load_n(&w->closing, __ATOMIC_SEQ_CST)) /* stopped() may block */
+            return svcd_wctl_ret(w, SVCD_HOLD_GONE);
+        if (stop_now) {
+            /* The simulator's own stop path (Ctrl-C) runs from here */
+            w->close_cause = SVCD_CTL_C_INTERRUPTED;
+            w->paused = 0;
+            w->mode = SVCD_CTL_RUN;
+            w->poll.armed = 0;
+            w->st_flags |= SVCD_CTL_SF_STOPPING;
+            svcd_wctl_sync(w, SVCD_CTL_RUNNING, 0, t, t, t_next);
+            return svcd_wctl_ret(w, SVCD_HOLD_GO);
+        }
+        if (w->lease_pid && !svcd_pid_alive(w->lease_pid, w->lease_start)) {
+            svcd_wctl_lost(w);
+            w->poll.armed = 0;
+            w->sealed_this_pause = 0;
+            w->pause_published = 0;
+            svcd_wctl_sync(w, SVCD_CTL_RUNNING, 0, t, t, t_next);
+            return svcd_wctl_ret(w, SVCD_HOLD_GO);
+        }
+        /* a command (or the tick): look again */
+    }
+}
+
+const uint8_t *svcd_writer_ctl_want(const svcd_writer *w, uint32_t *nunits)
+{
+    (void)w;
+    if (nunits) *nunits = 0;
+    return NULL; /* SELECT is not implemented yet */
+}
+
+void svcd_writer_ctl_selected(svcd_writer *w, uint64_t t)
+{
+    (void)w;
+    (void)t;
+}
+
+int svcd_writer_ctl_initially(const svcd_writer *w, uint32_t unit)
+{
+    (void)w;
+    (void)unit;
+    return 1;
+}
+
+/* At close, after the savers: CLOSED, wake and release a paused thread,
+ * take the page and the pointer away.  1: a thread is still in hold after
+ * 2 s; then the page and the writer stay allocated (leaked) under it. */
+static int svcd_wctl_close(svcd_writer *w, int rc)
+{
+    svcd_ctl_page *p = w->ctl;
+    if (!p) return 0;
+    int leak = 0;
+    if ((int32_t)getpid() == p->pid) {
+        __atomic_store_n(&w->closing, 1, __ATOMIC_SEQ_CST);
+        svcd_futex_wake(&p->cmd_gen);
+        /* A thread paused in hold returns GONE within one wake (or its
+         * 100 ms tick); only then is it safe to write the status (one
+         * writer) and unmap */
+        struct timespec t0, now;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        while (__atomic_load_n(&w->inhold, __ATOMIC_SEQ_CST)) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if ((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000 >= 2000)
+                break;
+            struct timespec ts = {0, 1000000};
+            nanosleep(&ts, NULL);
+        }
+        leak = __atomic_load_n(&w->inhold, __ATOMIC_SEQ_CST) != 0;
+        if (!leak) {
+            const uint64_t t = w->t_end > w->last_t ? w->t_end : w->last_t;
+            w->paused = 0;
+            w->mode = SVCD_CTL_RUN;
+            svcd_wctl_sync(w, SVCD_CTL_CLOSED,
+                           (uint32_t)(w->close_cause ? w->close_cause
+                                      : rc               ? SVCD_CTL_C_FAILED
+                                                         : SVCD_CTL_C_FINISHED),
+                           t, t, SVCD_T_UNKNOWN);
+            svcd_futex_wake(&p->cmd_gen);
+        }
+        /* Only our own files: a newer run of the store may have replaced
+         * them (the store through its fd: the process may have changed
+         * directory since svcd_writer_open) */
+        struct stat st;
+        if (fstatat(w->ctl_dirfd, "control", &st, AT_SYMLINK_NOFOLLOW) == 0
+            && (uint64_t)st.st_ino == w->ctl_ino)
+            unlinkat(w->ctl_dirfd, "control", 0);
+        svcd_ctl_where where;
+        if (svcd_ctl_where_at(w->dirfd, &where) == 0 && where.nonce == w->ctl_nonce
+            && where.pid == p->pid)
+            unlinkat(w->dirfd, "ctl", 0);
+        if (leak)
+            fprintf(stderr, "svcd: a thread is still paused in %s; its control page and "
+                            "writer stay allocated\n", w->id.path);
+    }
+    close(w->ctl_dirfd);
+    w->ctl_dirfd = -1;
+    if (leak) return 1; /* w->ctl stays: the thread in hold reads it */
+    munmap((void *)p, w->ctl_len);
+    w->ctl = NULL;
     return 0;
 }
 
@@ -629,6 +1172,7 @@ int svcd_writer_close(svcd_writer *w, char *err, size_t errlen)
         if (svcd_index_finish(w->ix, &w->id, ierr, sizeof ierr) != 0) svcd_ix_warn(w, ierr);
         svcd_index_close(w->ix);
     }
+    const int leak = svcd_wctl_close(w, rc);
     for (int i = 0; i < w->nbufs; ++i) {
         svcd_buf *b = &w->bufs[i];
         if (b->map) {
@@ -642,6 +1186,8 @@ int svcd_writer_close(svcd_writer *w, char *err, size_t errlen)
     svcd_cache_close(&w->cache);
     munmap((void *)w->state, 4096);
     close(w->dirfd);
+    w->dirfd = -1;
+    if (leak) return rc; /* a thread still in hold reads w and w->bufs[] */
     free(w->bufs);
     free(w->dir);
     free(w);

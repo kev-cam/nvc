@@ -24,6 +24,7 @@ lib_libthirdparty_a_SOURCES += \
 EXTRA_DIST += \
 	thirdparty/svcd/svcd_util.c \
 	thirdparty/svcd/svcd_cache.c \
+	thirdparty/svcd/svcd_ctl.c \
 	thirdparty/svcd/svcd_writer.c \
 	thirdparty/svcd/svcd_reader.c \
 	thirdparty/svcd/svcd_nvc.c \

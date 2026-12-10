@@ -98,11 +98,119 @@ size_t svcd_cache_page_up(size_t n);
 /* A new SEQ.raw with room for cap bytes after the header, mapped
  * read-write; header filled, OPEN.  With tmpname (64 bytes) the file gets
  * a unique temporary name, written there, for svcd_cache_publish. */
-void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, char *tmpname, int *fdp);
+void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, uint64_t t_last, char *tmpname,
+                        int *fdp);
 int svcd_cache_publish(svcd_cache *c, const char *tmpname, uint64_t seq);
 int svcd_cache_rename(svcd_cache *c, uint64_t from, uint64_t to);
 void svcd_cache_unlink(svcd_cache *c, uint64_t seq);
 void *svcd_cache_map(svcd_cache *c, uint64_t seq, size_t *lenp);
+
+
+/* The key dir of a store (ROOT/KEY), whether or not the cache is on */
+int svcd_cache_key_dir(const char *store_dir, char *buf, size_t len);
+/* Make ROOT and ROOT/KEY for a store if missing (0755), and require both
+ * to be directories of our own (clearing group/other write on them).
+ * Returns an O_DIRECTORY fd of the key dir with its path in keydir, or -1:
+ * bad names the directory that is not ours ("" for other errors). */
+int svcd_cache_mkdirs_owned(const char *store_dir, char *keydir, size_t keylen, char *bad,
+                            size_t badlen);
+
+/*----------------------------------------------------------------------
+ * Control channel (svcd_ctl.c, writer half in svcd_writer.c)
+ */
+#ifdef __cplusplus
+#define SVCD_STATIC_ASSERT(c, m) static_assert(c, m)
+#else
+#define SVCD_STATIC_ASSERT(c, m) _Static_assert(c, m)
+#endif
+
+#define SVCD_CTL_MAGIC "SVCDCTL1"
+#define SVCD_CTL_VERSION 1
+#define SVCD_CTL_HEAD 4096
+
+typedef struct svcd_ctl_page {
+    /* identity: written before the rename, never changed (pflags may
+     * gain SEAL_ON_PAUSE if the writer loses its live tail) */
+    char magic[8];       /*   0 */
+    uint32_t version;    /*   8 */
+    uint32_t caps;       /*  12 SVCD_CTL_CAP_* */
+    uint64_t nonce;      /*  16 == STORE/ctl */
+    int32_t pid;         /*  24 the process that advances time */
+    uint32_t uid;        /*  28 its euid */
+    uint32_t time_mul;   /*  32 */
+    int32_t time_exp;    /*  36 */
+    uint32_t nunits;     /*  40 selectable variables; 0 = no SELECT */
+    uint32_t sel_off;    /*  44 = 4096 */
+    uint32_t sel_bytes;  /*  48 ceil(nunits/64)*8 */
+    uint32_t pflags;     /*  52 SVCD_CTL_PF_* */
+    uint64_t pid_start;  /*  56 /proc/self/stat field 22; 0 off Linux */
+    int64_t created_ns;  /*  64 CLOCK_REALTIME */
+    char dialect[16];    /*  72 */
+    uint8_t pad0[40];    /*  88 */
+    char host[64];       /* 128 gethostname, NUL padded */
+    /* commands: controllers only, under flock(LOCK_EX); seqlock on cmd_gen */
+    uint32_t cmd_gen;    /* 192 futex word the writer waits on; odd while written */
+    uint32_t cmd_seq;    /* 196 +1 per run command */
+    uint32_t cmd;        /* 200 SVCD_CTL_RUN.. */
+    uint32_t cmd_flags;  /* 204 SVCD_CTL_F_* */
+    uint64_t arg;        /* 208 STEP: n >= 1; UNTIL: time */
+    int32_t ctl_pid;     /* 216 sender */
+    uint32_t sel_gen;    /* 220 +1 per change of want[] */
+    uint64_t ctl_start;  /* 224 sender's /proc start time (0 unknown) */
+    uint32_t seal_gen;   /* 232 +1 per seal request */
+    uint8_t pad1[84];    /* 236 */
+    /* status: the writer only; seqlock on st_seq; st_gen is the
+     * controllers' futex word */
+    uint32_t st_gen;     /* 320 +1 after each publish */
+    uint32_t st_seq;     /* 324 odd while written */
+    uint32_t state;      /* 328 SVCD_CTL_RUNNING.. */
+    uint32_t cause;      /* 332 SVCD_CTL_C_* */
+    uint32_t cmd_acked;  /* 336 last cmd_seq taken in */
+    uint32_t sel_applied;/* 340 sel_gen in force */
+    uint32_t seal_acked; /* 344 */
+    uint32_t st_flags;   /* 348 SVCD_CTL_SF_* */
+    uint64_t t;          /* 352 */
+    uint64_t t_hold;     /* 360 */
+    uint64_t t_next;     /* 368 */
+    uint64_t steps_left; /* 376 0 = none */
+    uint64_t until;      /* 384 SVCD_T_UNKNOWN = none */
+    uint64_t seq;        /* 392 open segment at publish */
+    int64_t changed_ns;  /* 400 */
+    int32_t by_pid;      /* 408 sender of the command in force (0 none) */
+    uint32_t by_flags;   /* 412 its flags */
+    uint8_t pad2[96];    /* 416..511; the rest of the 4096-byte head is zero */
+} svcd_ctl_page;
+/* At sel_off: want[sel_bytes] (controllers: 1 = record), then
+ * recorded[sel_bytes] (writer: the set applied).  Bit i = byte i/8, bit
+ * i%8.  File size = 4096 + page_up(2*sel_bytes), or 4096 when nunits == 0. */
+
+SVCD_STATIC_ASSERT(sizeof(svcd_ctl_page) == 512, "svcd_ctl_page is 512 bytes");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, host) == 128, "svcd_ctl_page.host");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, cmd_gen) == 192, "svcd_ctl_page.cmd_gen");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, ctl_start) == 224, "svcd_ctl_page.ctl_start");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, seal_gen) == 232, "svcd_ctl_page.seal_gen");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, st_gen) == 320, "svcd_ctl_page.st_gen");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, t) == 352, "svcd_ctl_page.t");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, changed_ns) == 400, "svcd_ctl_page.changed_ns");
+SVCD_STATIC_ASSERT(offsetof(svcd_ctl_page, by_flags) == 412, "svcd_ctl_page.by_flags");
+
+/* The page's file size for nunits selectable variables */
+size_t svcd_ctl_page_size(uint32_t nunits);
+/* Field 22 of /proc/PID/stat (start time in clock ticks); 0 unknown */
+uint64_t svcd_proc_start(int32_t pid);
+/* 1 if pid is alive and (start != 0) started at start; EPERM is alive, a
+ * zombie (exited, not yet reaped) is not */
+int svcd_pid_alive(int32_t pid, uint64_t start);
+/* Shared futex on a word of the page (no-ops / sleeps off Linux) */
+void svcd_futex_wait(uint32_t *addr, uint32_t val, int ms);
+void svcd_futex_wake(uint32_t *addr);
+int64_t svcd_realtime_ns(void);
+/* STORE/ctl: written as ctl.tmp and renamed */
+int svcd_ctl_write_pointer(int store_dirfd, uint64_t nonce, int32_t pid, uint32_t uid,
+                           const char *page);
+/* svcd_ctl_where_of() through the store's directory fd */
+struct svcd_ctl_where;
+int svcd_ctl_where_at(int store_dirfd, struct svcd_ctl_where *w);
 
 
 /* zstd through dlopen, so programs that embed the writer need no link
