@@ -1026,6 +1026,7 @@ issue954        normal,2008
 issue950        normal,2008
 issue957        wave,2008,dump-arrays
 signal37        normal
+signal38        normal
 issue960        normal
 issue962        wave,dump-arrays
 issue963        normal
@@ -1249,7 +1250,7 @@ logic3d1        normal
 logic3d2        normal
 logic3d3        normal
 logic3d4        normal
-logic3d5        normal,fail
+logic3d5        normal
 logic3d6        normal
 logic3d7        normal
 logic3d8        normal

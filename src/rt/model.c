@@ -18050,7 +18050,14 @@ static void defer_driving_update(rt_model_t *m, rt_nexus_t *n)
 
 static void update_driving(rt_model_t *m, rt_nexus_t *n, bool safe)
 {
-   if (n->n_sources == 1 || safe) {
+   // A composite resolved as a whole is resolved once its sources have
+   // all their values of the cycle, even with one source: its other
+   // fields' transactions of the same cycle may be yet to be applied (the
+   // resolution function would see some fields new and some old)
+   const bool whole = n->signal->resolution != NULL
+      && (n->signal->resolution->flags & R_COMPOSITE);
+
+   if ((n->n_sources == 1 && !whole) || safe) {
       n->active_delta = m->iteration;
       n->flags &= ~NET_F_PENDING;
 
