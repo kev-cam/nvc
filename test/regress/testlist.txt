@@ -1292,3 +1292,4 @@ tap2            shell
 svcd1           shell
 svcd2           shell
 svcd3           shell
+svcd4           shell

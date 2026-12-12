@@ -118,6 +118,8 @@ typedef struct {
    double      slope;     // per second, as the waveform store keeps it
    bool        active;    // in the model's pwl_active
    bool        changed;   // in the model's pwl_changed
+   bool        dirty;     // in the model's pwl_dirty: to work out again
+   bool        matured;   // ... and a point of a driver on it matured
 } rt_pwl_t;
 
 typedef struct _rt_model {
@@ -287,6 +289,7 @@ typedef struct _rt_model {
    hash_t            *pwl;
    A(rt_pwl_t *)      pwl_active;
    A(rt_pwl_t *)      pwl_changed;
+   A(rt_pwl_t *)      pwl_dirty;
    int                pwl_lock;
 } rt_model_t;
 
@@ -331,6 +334,7 @@ static void *source_value(rt_nexus_t *nexus, rt_source_t *src);
 static void free_value(rt_nexus_t *n, rt_value_t v);
 static void copy_value_ptr(rt_nexus_t *n, rt_value_t *v, const void *p);
 static inline void *nexus_effective(rt_nexus_t *n);
+static inline void *nexus_driving(rt_nexus_t *n);
 static inline uint8_t *value_ptr(rt_nexus_t *n, rt_value_t *v);
 static void defer_driving_update(rt_model_t *m, rt_nexus_t *n);
 static rt_nexus_t *clone_nexus(rt_model_t *m, rt_nexus_t *old, int offset);
@@ -1198,6 +1202,18 @@ void model_free(rt_model_t *m)
       if (thread != NULL)
          tlab_release(thread->tlab);
    }
+
+   if (m->pwl != NULL) {
+      hash_iter_t it = HASH_BEGIN;
+      const void *key;
+      void *value;
+      while (hash_iter(m->pwl, &it, &key, &value))
+         free(value);
+      hash_free(m->pwl);
+   }
+   ACLEAR(m->pwl_active);
+   ACLEAR(m->pwl_changed);
+   ACLEAR(m->pwl_dirty);
 
    free(m->procq.tasks);
    free(m->next_procq.tasks);
@@ -14064,16 +14080,30 @@ static inline void *nexus_last_value(rt_nexus_t *n)
 ////////////////////////////////////////////////////////////////////////////////
 // Piecewise-linear signals (SIG_F_PWL, type_is_pwl)
 //
-// A real signal of a type marked PWL that has one driver ramps from its
-// value when its driver's next transaction was scheduled (or the last one
-// matured) to that transaction's value at its time: the next point is
-// known because it is scheduled.  Events are pushed only at the points,
-// with their values; a process reading the signal between them gets the
-// value on the ramp (written in place at the start of each time step,
-// which is no event).  The ramp is evaluated exactly as a waveform store
-// evaluates the level and slope recorded for it (libsvcd's evaluation
-// rule for femtosecond times), so what the design reads, what is stored
-// and what a viewer shows are the same bits.
+// Every nexus of a real signal of a type marked PWL is piecewise-linear
+// between its points.  Its points are the transactions scheduled on the
+// drivers beneath it (on it, or behind the port sources it is resolved
+// from): the next point is known because it is scheduled.  Its value at a
+// point is what its resolution would give from its sources' values then
+// (a source with a ramp of its own gives the value on it); from now to
+// the next point it ramps, from the value in force now.
+//
+// Events are pushed only at the points, with their values, as for any
+// signal.  A process reading the signal between them reads the ramp:
+// at the start of each time step every nexus in a ramp takes its value
+// in place (its driving value; an inout port the value of its actual),
+// which is no event and wakes nothing.  The hooks on the drivers only
+// mark a nexus; ramps are worked out on the simulation thread once a time
+// step, after every reaction to it has scheduled (pwl_settle).
+//
+// A ramp is evaluated exactly as a waveform store evaluates the level and
+// slope recorded for it (libsvcd's rule for femtosecond times), so what
+// the design reads, what is stored and what a viewer shows are the same
+// bits.  A nexus with sources other than drivers and ports without
+// conversion functions (forcing, deposits, implicit signals, mixed-mode
+// nets) steps as before.
+
+#define PWL_MAX_DEPTH 16
 
 static inline void pwl_lock(rt_model_t *m)
 {
@@ -14103,14 +14133,247 @@ static double pwl_seconds(uint64_t n)
    return q;
 }
 
-// The ramp's value at t: level + slope x dt, no fused multiply-add
+// The ramp's value at t: level + slope x dt, no fused multiply-add; its
+// point at t1 and after
 static double pwl_value(const rt_pwl_t *p, uint64_t t)
 {
    if (t <= p->t0)
       return p->v0;
+   else if (t >= p->t1)
+      return p->v1;
    volatile double prod = p->slope * pwl_seconds(t - p->t0);
    volatile double sum = p->v0 + prod;
    return sum;
+}
+
+static inline bool pwl_nexus_ok(rt_nexus_t *n)
+{
+   return (n->signal->shared.flags & SIG_F_PWL)
+      && n->size == sizeof(double) && n->width == 1;
+}
+
+static rt_pwl_t *pwl_get(rt_model_t *m, rt_nexus_t *n, bool create)
+{
+   if (m->pwl == NULL) {
+      if (!create)
+         return NULL;
+      m->pwl = hash_new(64);
+   }
+
+   rt_pwl_t *p = hash_get(m->pwl, n);
+   if (p == NULL && create) {
+      p = xcalloc(sizeof(rt_pwl_t));
+      p->nexus = n;
+      hash_put(m->pwl, n, p);
+   }
+   return p;
+}
+
+// From a driver hook (any thread): the transactions of a driver of PWL
+// nexus n changed (matured: one became its value now)
+static void pwl_mark(rt_model_t *m, rt_nexus_t *n, bool matured)
+{
+   if (!pwl_nexus_ok(n))
+      return;
+
+   pwl_lock(m);
+   rt_pwl_t *p = pwl_get(m, n, true);
+   p->matured |= matured;
+   if (!p->dirty) {
+      p->dirty = true;
+      APUSH(m->pwl_dirty, p);
+   }
+   pwl_unlock(m);
+}
+
+static bool pwl_eval(rt_model_t *m, rt_nexus_t *n, uint64_t t, void *out,
+                     bool own_ramp, int depth);
+
+// The value source src of nexus n gives at time t (false: cannot be told;
+// *null: it gives none)
+static bool pwl_source_at(rt_model_t *m, rt_nexus_t *n, rt_source_t *src,
+                          uint64_t t, void *out, bool *null, int depth)
+{
+   *null = false;
+   const size_t bytes = n->size * n->width;
+
+   switch (src->tag) {
+   case SOURCE_DRIVER:
+      {
+         if (src->disconnected) {
+            *null = true;
+            return true;
+         }
+         waveform_t *w = &(src->u.driver.waveforms);
+         for (waveform_t *x = w->next;
+              x != NULL && (int64_t)x->when >= 0 && x->when <= t; x = x->next)
+            w = x;
+         memcpy(out, value_ptr(n, &w->value), bytes);
+         return true;
+      }
+   case SOURCE_PORT:
+      if (src->u.port.conv_func != NULL
+          || src->u.port.input->size != n->size
+          || src->u.port.input->width != n->width)
+         return false;
+      return pwl_eval(m, src->u.port.input, t, out, true, depth + 1);
+   default:
+      return false;
+   }
+}
+
+// The record scope a composite resolution resolves, and its outermost
+// resolved scope (as call_resolution)
+static rt_scope_t *pwl_res_scope(rt_nexus_t *n, rt_scope_t **rscope)
+{
+   rt_scope_t *scope = n->signal->parent;
+   *rscope = scope;
+   while (is_signal_scope(scope->parent)) {
+      scope = scope->parent;
+      if (scope->flags & SCOPE_F_RESOLVED)
+         *rscope = scope;
+   }
+   return scope;
+}
+
+static bool pwl_gather(rt_model_t *m, rt_scope_t *scope, uint64_t t,
+                       uint8_t *buf, int stride, int nonnull, int depth)
+{
+   for (int i = 0; i < scope->signals.count; i++) {
+      rt_signal_t *s = scope->signals.items[i];
+      rt_nexus_t *n = &(s->nexus);
+      if (s->n_nexus != 1)
+         return false;
+      int o = 0;
+      for (rt_source_t *src = &(n->sources); src; src = src->chain_input) {
+         bool null;
+         uint8_t tmp[n->size * n->width];
+         if (!pwl_source_at(m, n, src, t, tmp, &null, depth))
+            return false;
+         else if (null)
+            continue;
+         else if (o == nonnull)
+            return false;
+         memcpy(buf + s->offset + (o++ * stride), tmp, n->size * n->width);
+      }
+      if (o != nonnull)
+         return false;
+   }
+
+   for (int i = 0; i < scope->children.count; i++) {
+      if (!pwl_gather(m, scope->children.items[i], t, buf, stride, nonnull,
+                      depth))
+         return false;
+   }
+
+   return true;
+}
+
+// The driving value of nexus n at time t (now, or a point no later than
+// the next one beneath it), as its sources and resolution give it; a
+// nexus beneath with a ramp gives the value on it
+static bool pwl_eval(rt_model_t *m, rt_nexus_t *n, uint64_t t, void *out,
+                     bool own_ramp, int depth)
+{
+   if (depth > PWL_MAX_DEPTH || n->n_sources == 0)
+      return false;
+
+   if (own_ramp && pwl_nexus_ok(n)) {
+      rt_pwl_t *p = pwl_get(m, n, false);
+      if (p != NULL && p->active && !p->dirty) {
+         const double v = pwl_value(p, t);
+         memcpy(out, &v, sizeof(double));
+         return true;
+      }
+   }
+
+   const size_t bytes = n->size * n->width;
+   res_memo_t *r = n->signal->resolution;
+
+   // (the sources' values, for a scalar: as a resolution function of it
+   // takes them)
+   int nonnull = 0;
+   uint8_t vals[n->n_sources][bytes];
+   for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+      bool null;
+      if (!pwl_source_at(m, n, s, t, vals[nonnull], &null, depth))
+         return false;
+      else if (!null)
+         nonnull++;
+   }
+
+   if (r == NULL || ((n->flags & NET_F_R_IDENT) && nonnull == 1)) {
+      if (nonnull != 1)
+         return false;
+      memcpy(out, vals[0], bytes);
+      return true;
+   }
+   else if (nonnull == 0)
+      return false;   // (a bus with every driver off)
+
+   model_thread_t *thread = model_thread(m);
+   if (thread->tlab == NULL)
+      return false;
+
+   const uint32_t mark = tlab_mark(thread->tlab);
+   bool ok = false;
+
+   if (r->flags & R_COMPOSITE) {
+      rt_scope_t *rscope, *scope = pwl_res_scope(n, &rscope);
+      uint8_t *inputs = tlab_alloc(thread->tlab, nonnull * scope->size);
+      jit_scalar_t result;
+      if (pwl_gather(m, scope, t, inputs, scope->size, nonnull, depth)
+          && jit_try_call(m->jit, r->closure.handle, &result,
+                          r->closure.context, inputs, nonnull)) {
+         memcpy(out, result.pointer + n->signal->offset + n->offset
+                - rscope->offset, bytes);
+         ok = true;
+      }
+   }
+   else if (n->width == 1 && n->size == sizeof(double)) {
+      jit_scalar_t result;
+      if (jit_try_call(m->jit, r->closure.handle, &result,
+                       r->closure.context, vals, nonnull)) {
+         memcpy(out, &result.real, sizeof(double));
+         ok = true;
+      }
+   }
+
+   tlab_trim(thread->tlab, mark);
+   return ok;
+}
+
+// The time of the next point beneath nexus n, or TIME_HIGH (false: cannot
+// be told)
+static bool pwl_next_point(rt_model_t *m, rt_nexus_t *n, uint64_t *t1,
+                           int depth)
+{
+   if (depth > PWL_MAX_DEPTH)
+      return false;
+
+   for (rt_source_t *s = &(n->sources); s && n->n_sources > 0;
+        s = s->chain_input) {
+      switch (s->tag) {
+      case SOURCE_DRIVER:
+         for (waveform_t *x = s->u.driver.waveforms.next; x; x = x->next) {
+            if ((int64_t)x->when < 0)
+               continue;   // (a null transaction is not a point)
+            if (x->when > m->now && x->when < *t1)
+               *t1 = x->when;
+            break;
+         }
+         break;
+      case SOURCE_PORT:
+         if (s->u.port.conv_func != NULL
+             || !pwl_next_point(m, s->u.port.input, t1, depth + 1))
+            return false;
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return true;
 }
 
 static void pwl_mark_changed(rt_model_t *m, rt_pwl_t *p)
@@ -14121,79 +14384,100 @@ static void pwl_mark_changed(rt_model_t *m, rt_pwl_t *p)
    }
 }
 
-// The driver of PWL nexus n has a new next transaction, or one matured:
-// start the ramp to the next one from the value in force now
-static void pwl_follow(rt_model_t *m, rt_nexus_t *n)
+static void pwl_set_level(rt_model_t *m, rt_pwl_t *p, double v)
 {
-   if (n->n_sources != 1 || n->sources.tag != SOURCE_DRIVER
-       || n->size != sizeof(double) || n->width != 1)
-      return;   // Resolved, or not a scalar real: steps
+   const bool was = p->active;
+   p->active = false;
+   p->t0 = p->t1 = m->now;
+   p->v0 = p->v1 = v;
+   p->slope = 0.0;
+   if (was)
+      pwl_mark_changed(m, p);
+}
 
-   waveform_t *w_now = &(n->sources.u.driver.waveforms);
-   waveform_t *next = w_now->next;
-   while (next != NULL && (int64_t)next->when < 0)
-      next = next->next;   // (null transactions: not a point)
+// Work out the ramp of nexus n from now, then of what it is a source of
+static void pwl_follow(rt_model_t *m, rt_nexus_t *n, bool matured, int depth)
+{
+   if (depth > PWL_MAX_DEPTH || !pwl_nexus_ok(n))
+      return;
 
-   pwl_lock(m);
+   rt_pwl_t *p = pwl_get(m, n, true);
+   p->dirty = false;
+   matured |= p->matured;
+   p->matured = false;
 
-   if (m->pwl == NULL)
-      m->pwl = hash_new(64);
-
-   rt_pwl_t *p = hash_get(m->pwl, n);
-   if (p == NULL && (next == NULL || next->when <= m->now)) {
-      pwl_unlock(m);
-      return;   // Never in a ramp and not now either
+   double v_now;
+   uint64_t t1 = TIME_HIGH;
+   if (!pwl_next_point(m, n, &t1, 0)
+       || !pwl_eval(m, n, m->now, &v_now, false, 0)) {
+      if (p->active)
+         pwl_set_level(m, p, *(double *)nexus_effective(n));
+      return;   // Not one that can ramp: steps
    }
-   else if (p == NULL) {
-      p = xcalloc(sizeof(rt_pwl_t));
-      p->nexus = n;
-      hash_put(m->pwl, n, p);
-   }
 
-   double driven;
-   memcpy(&driven, value_ptr(n, &w_now->value), sizeof(double));
-   const double v_now =
-      (p->active && m->now < p->t1) ? pwl_value(p, m->now) : driven;
+   // From the value in force: on the ramp it is in, unless a point beneath
+   // matured now (the value may jump there)
+   if (!matured && p->active && m->now < p->t1)
+      v_now = pwl_value(p, m->now);
 
-   if (next != NULL && next->when > m->now) {
-      double v1;
-      memcpy(&v1, value_ptr(n, &next->value), sizeof(double));
-      if (p->active && p->t1 == next->when
-          && memcmp(&p->v1, &v1, sizeof(double)) == 0) {
-         pwl_unlock(m);
-         return;   // A later point was added: this ramp is unchanged
-      }
-
+   double v1;
+   if (t1 == TIME_HIGH || !pwl_eval(m, n, t1, &v1, false, 0))
+      pwl_set_level(m, p, v_now);
+   else if (!(p->active && p->t1 == t1 && memcmp(&p->v1, &v1, 8) == 0
+              && p->t0 <= m->now && !matured)) {
       p->t0 = m->now;
       p->v0 = v_now;
-      p->t1 = next->when;
+      p->t1 = t1;
       p->v1 = v1;
-      p->slope = (v1 - v_now) / pwl_seconds(p->t1 - p->t0);
+      p->slope = (v1 - v_now) / pwl_seconds(t1 - m->now);
       if (!p->active) {
          p->active = true;
          APUSH(m->pwl_active, p);
       }
       pwl_mark_changed(m, p);
    }
-   else if (p->active || p->changed) {
-      // The last point matured, or the ramp's point was taken back by a
-      // transaction now: a level from here (dropped from pwl_active by
-      // pwl_refresh)
-      p->active = false;
-      p->t0 = p->t1 = m->now;
-      p->v0 = p->v1 = driven;
-      p->slope = 0.0;
-      pwl_mark_changed(m, p);
-   }
+   else
+      return;   // Unchanged: nothing above it changes either
 
-   pwl_unlock(m);
+   for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+      if (o->tag == SOURCE_PORT && o->u.port.conv_func == NULL)
+         pwl_follow(m, o->u.port.output, matured, depth + 1);
+   }
 }
 
-// A new time step: each signal in a ramp takes its value on the ramp, in
-// place (no event, nothing wakes up); one whose point is now matures as
-// usual in this cycle
+// The time step's marks become ramps (simulation thread, no process
+// running)
+static void pwl_settle(rt_model_t *m)
+{
+   while (m->pwl_dirty.count > 0) {
+      pwl_lock(m);
+      rt_pwl_t *p = m->pwl_dirty.items[--m->pwl_dirty.count];
+      pwl_unlock(m);
+      if (p->dirty)
+         pwl_follow(m, p->nexus, false, 0);
+   }
+}
+
+// The value of nexus n's ramp is its driving value; the effective value
+// too unless it is a port of mode inout (whose effective value is its
+// actual's)
+static void pwl_write(rt_nexus_t *n, double v)
+{
+   if (n->flags & NET_F_EFFECTIVE) {
+      memcpy(nexus_driving(n), &v, sizeof(double));
+      if (n->flags & NET_F_INOUT)
+         return;
+   }
+   memcpy(nexus_effective(n), &v, sizeof(double));
+}
+
+// A new time step: each nexus in a ramp takes its value on the ramp, in
+// place (no event, nothing wakes up), and so do the ports of mode inout
+// whose actual it is; one whose point is now matures as usual
 static void pwl_refresh(rt_model_t *m)
 {
+   pwl_settle(m);
+
    int nactive = 0;
    for (int i = 0; i < m->pwl_active.count; i++) {
       rt_pwl_t *p = m->pwl_active.items[i];
@@ -14204,7 +14488,15 @@ static void pwl_refresh(rt_model_t *m)
 
       if (m->now > p->t0 && m->now < p->t1) {
          const double v = pwl_value(p, m->now);
-         memcpy(nexus_effective(p->nexus), &v, sizeof(double));
+         pwl_write(p->nexus, v);
+         for (rt_source_t *s = &(p->nexus->sources); s; s = s->chain_input) {
+            if (s->tag != SOURCE_PORT || s->u.port.conv_func != NULL)
+               continue;
+            rt_nexus_t *f = s->u.port.input;
+            if ((f->flags & NET_F_INOUT) && (f->flags & NET_F_EFFECTIVE)
+                && f->size == sizeof(double))
+               memcpy(nexus_effective(f), &v, sizeof(double));
+         }
       }
    }
    ATRIM(m->pwl_active, nactive);
@@ -14215,6 +14507,19 @@ static void pwl_refresh(rt_model_t *m)
    ATRIM(m->pwl_changed, 0);
 }
 
+// The ramp nexus n is in now, if any (an inout port: its actual's)
+static const rt_pwl_t *pwl_shown(rt_model_t *m, rt_nexus_t *n)
+{
+   if ((n->flags & NET_F_INOUT) && (n->flags & NET_F_EFFECTIVE)) {
+      for (rt_source_t *o = n->outputs; o; o = o->chain_output) {
+         if (o->tag == SOURCE_PORT && o->u.port.conv_func == NULL)
+            return pwl_get(m, o->u.port.output, false);
+      }
+      return NULL;
+   }
+   return pwl_get(m, n, false);
+}
+
 // The ramp signal s is in now, if any: its start and its slope
 bool model_pwl_ramp(rt_model_t *m, rt_signal_t *s, uint64_t *t0,
                     double *v0, double *slope)
@@ -14222,27 +14527,37 @@ bool model_pwl_ramp(rt_model_t *m, rt_signal_t *s, uint64_t *t0,
    if (m->pwl == NULL || !(s->shared.flags & SIG_F_PWL))
       return false;
 
-   pwl_lock(m);
-   const rt_pwl_t *p = hash_get(m->pwl, &(s->nexus));
-   const bool active = p != NULL && p->active;
-   if (active) {
-      *t0 = p->t0;
-      *v0 = p->v0;
-      *slope = p->slope;
-   }
-   pwl_unlock(m);
-   return active;
+   const rt_pwl_t *p = pwl_shown(m, &(s->nexus));
+   if (p == NULL || !p->active)
+      return false;
+
+   *t0 = p->t0;
+   *v0 = p->v0;
+   *slope = p->slope;
+   return true;
 }
 
 // The ramps that changed in this time step, each once: level and slope
-// from now (slope 0.0: a level).  For the waveform dumper, at the end of
-// a time step.
+// from now (slope 0.0: a level), for the signals that show them (a ramp
+// of a resolved signal is shown by the ports of mode inout it is the
+// actual of, too).  For the waveform dumper, at the end of a time step.
 void model_pwl_drain(rt_model_t *m, model_pwl_fn_t fn, void *ctx)
 {
+   pwl_settle(m);
+
    for (int i = 0; i < m->pwl_changed.count; i++) {
       rt_pwl_t *p = m->pwl_changed.items[i];
       p->changed = false;
-      (*fn)(p->nexus->signal, p->v0, p->active ? p->slope : 0.0, ctx);
+      const double slope = p->active ? p->slope : 0.0;
+      rt_nexus_t *n = p->nexus;
+      if (!((n->flags & NET_F_INOUT) && (n->flags & NET_F_EFFECTIVE)))
+         (*fn)(n->signal, p->v0, slope, ctx);
+      for (rt_source_t *s = &(n->sources); s; s = s->chain_input) {
+         if (s->tag == SOURCE_PORT && s->u.port.conv_func == NULL
+             && (s->u.port.input->flags & NET_F_INOUT)
+             && (s->u.port.input->flags & NET_F_EFFECTIVE))
+            (*fn)(s->u.port.input->signal, p->v0, slope, ctx);
+      }
    }
    ATRIM(m->pwl_changed, 0);
 }
@@ -17037,7 +17352,7 @@ static void sched_driver(rt_model_t *m, rt_nexus_t *n, uint64_t after,
          deltaq_insert_driver(m, after, d);
 
       if (unlikely(n->signal->shared.flags & SIG_F_PWL))
-         pwl_follow(m, n);
+         pwl_mark(m, n, false);
    }
 }
 
@@ -18153,7 +18468,7 @@ static void update_driver(rt_model_t *m, rt_nexus_t *n, rt_source_t *source)
       free_waveform(m, w_next);
       source->disconnected = 0;
       if (unlikely(n->signal->shared.flags & SIG_F_PWL))
-         pwl_follow(m, n);
+         pwl_mark(m, n, true);
       update_driving(m, n, false);
    }
    else if (unlikely(w_next != NULL && w_next->when == -m->now)) {
@@ -19294,7 +19609,8 @@ static void model_cycle(rt_model_t *m)
    else {
       m->now = heap_min_key(m->eventq_heap);
       m->iteration = 0;
-      if (m->pwl_active.count > 0 || m->pwl_changed.count > 0)
+      if (m->pwl_active.count > 0 || m->pwl_changed.count > 0
+          || m->pwl_dirty.count > 0)
          pwl_refresh(m);
    }
 
