@@ -396,7 +396,7 @@ cat dfin.log
 [ $st = 0 ]
 grep -q 'FINISH called' dfin.log
 svcd check dfin.svcd
-svcd info dfin.svcd | grep -q 'time *0 \.\. 10000000$'
+svcd info dfin.svcd | grep -q 'time *0 \.\. 10000000\( \|$\)'
 svcd info dfin.svcd | grep -q '^not recorded: 1 span '
 svcd export-vcd dfin.svcd -o dfin.vcd
 cat dfin.vcd
@@ -420,7 +420,7 @@ wait $pid || st=$?
 pid=
 [ $st = 0 ]
 svcd check dstop.svcd
-svcd info dstop.svcd | grep -q 'time *0 \.\. 5000000$'
+svcd info dstop.svcd | grep -q 'time *0 \.\. 5000000\( \|$\)'
 [ $(svcd info dstop.svcd | grep -c 'not recorded') = 0 ]
 
 # A stop while paused ends the run gracefully: exit status 0, the store
@@ -437,6 +437,6 @@ cat stop.log
 [ $st = 0 ]
 [ ! -e stop.svcd/ctl ]
 svcd check stop.svcd
-svcd info stop.svcd | grep -q 'time *0 \.\. 10000000$'
+svcd info stop.svcd | grep -q 'time *0 \.\. 10000000\( \|$\)'
 
 echo PASSED

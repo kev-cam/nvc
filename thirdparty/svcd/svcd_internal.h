@@ -4,7 +4,8 @@
  * On-disk layout.  All integers little-endian (the writer's native order;
  * readers on big-endian hosts are not supported yet).
  *
- *   <store>/schema        svcd_schema_head, dialect name, blob
+ *   <store>/schema        svcd_schema_head (format 1) or svcd_schema_head2,
+ *                         dialect name, blob
  *   <store>/NNNNNN.seg    svcd_seg_head, blocks, svcd_seg_foot
  *   <store>/manifest      one text line per segment, in completion order
  *
@@ -18,10 +19,24 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define SVCD_SCHEMA_MAGIC "SVCDSCH1"
+/* Format 2 has a schema magic of its own: readers of format 1 never
+ * compared `version`, the magic is what makes them refuse.  From format 2
+ * on the version is compared, so later formats keep SVCDSCH2.  The other
+ * magics (segment, footer, cache file, control page) do not change with
+ * the format: a format 1 process deletes cache files whose magic it does
+ * not know, a live format 2 writer's open segment included. */
+#define SVCD_SCHEMA_MAGIC "SVCDSCH1"  /* format 1 */
+#define SVCD_SCHEMA_MAGIC2 "SVCDSCH2" /* format 2 and later */
 #define SVCD_SEG_MAGIC "SVCDSEG1"
 #define SVCD_FOOT_MAGIC "SVCDEND1"
 
+#ifdef __cplusplus
+#define SVCD_STATIC_ASSERT(c, m) static_assert(c, m)
+#else
+#define SVCD_STATIC_ASSERT(c, m) _Static_assert(c, m)
+#endif
+
+/* Format 1: the dialect name follows at 32 */
 typedef struct svcd_schema_head {
     char magic[8];
     uint32_t version;
@@ -30,15 +45,50 @@ typedef struct svcd_schema_head {
     uint64_t blob_hash;
 } svcd_schema_head;
 
+/* Format 2: the first 32 bytes as format 1 */
+typedef struct svcd_schema_head2 {
+    char magic[8];
+    uint32_t version;
+    uint32_t dialect_len;
+    uint64_t blob_len;
+    uint64_t blob_hash;
+    uint32_t head_len; /* 48 (a later format may grow it): the dialect name
+                          starts here, the blob after it */
+    uint32_t unit_mul; /* store unit multiplier; 0 = not declared */
+    int32_t unit_exp;  /* store unit exponent, -21..2 */
+    uint32_t flags;    /* 0 */
+} svcd_schema_head2; /* 48 bytes */
+#define SVCD_UNIT_EXP_MIN (-21)
+#define SVCD_UNIT_EXP_MAX 2
+
 typedef struct svcd_seg_head {
     char magic[8];
     uint32_t version;
     uint32_t nblocks;
     uint64_t seq;
-    uint64_t t_first;
+    uint64_t t_first; /* store units */
     uint64_t t_last;
-    uint64_t reserved[3];
+    /* Format 1: three reserved words, zero.  Format 2: the segment's time
+     * base, (base_hi:base_lo) x 10^time_exp s, its log's times being
+     * offsets from it in the same ticks; time_exp SVCD_EXP_NONE (and every
+     * format 1 segment, whatever these bytes hold): no segment time, the
+     * log carries absolute times in the dialect's own way */
+    uint64_t base_lo;
+    uint64_t base_hi;
+    int32_t time_exp;   /* SVCD_EXP_MIN..SVCD_EXP_MAX, or SVCD_EXP_NONE */
+    uint32_t seg_flags; /* 0 */
 } svcd_seg_head; /* 64 bytes */
+
+SVCD_STATIC_ASSERT(sizeof(svcd_schema_head) == 32, "svcd_schema_head is 32 bytes");
+SVCD_STATIC_ASSERT(sizeof(svcd_schema_head2) == 48, "svcd_schema_head2 is 48 bytes");
+SVCD_STATIC_ASSERT(offsetof(svcd_schema_head2, head_len) == 32
+                       && offsetof(svcd_schema_head2, unit_exp) == 40,
+                   "svcd_schema_head2 fields");
+SVCD_STATIC_ASSERT(sizeof(svcd_seg_head) == 64, "svcd_seg_head is 64 bytes");
+SVCD_STATIC_ASSERT(offsetof(svcd_seg_head, base_lo) == 40 && offsetof(svcd_seg_head, base_hi) == 48
+                       && offsetof(svcd_seg_head, time_exp) == 56
+                       && offsetof(svcd_seg_head, seg_flags) == 60,
+                   "svcd_seg_head fields");
 
 enum { SVCD_BLK_KEYFRAME = 1, SVCD_BLK_LOG = 2 };
 enum { SVCD_CODEC_RAW = 0, SVCD_CODEC_ZSTD = 1 };
@@ -79,7 +129,23 @@ typedef struct svcd_raw_head {
     uint64_t kf_off, kf_len;     /* keyframe, once DONE (kf_len may be 0) */
     int32_t pid;                 /* the writer (or reader) that made it */
     uint32_t from_reader;        /* decompressed by a reader */
-} svcd_raw_head;
+    /* Valid when version >= 2 (a format 1 process leaves them zero): the
+     * segment's time base, as in svcd_seg_head.  The writer stores
+     * base_lo, base_hi, then time_exp (release), all before the segment's
+     * first `committed` store with used > 0; a reader loads committed
+     * (acquire), then time_exp (acquire), then the base, each from the
+     * mapped head at that moment. */
+    volatile int32_t time_exp;   /* SVCD_EXP_NONE until the writer sets the segment time */
+    uint32_t zero;
+    volatile uint64_t base_lo;
+    volatile uint64_t base_hi;
+} svcd_raw_head; /* 112 bytes of the 4096-byte header page */
+
+SVCD_STATIC_ASSERT(offsetof(svcd_raw_head, from_reader) == 84
+                       && offsetof(svcd_raw_head, time_exp) == 88
+                       && offsetof(svcd_raw_head, base_lo) == 96
+                       && offsetof(svcd_raw_head, base_hi) == 104,
+                   "svcd_raw_head fields");
 
 typedef struct svcd_cache {
     int dirfd; /* -1: no cache */
@@ -118,12 +184,6 @@ int svcd_cache_mkdirs_owned(const char *store_dir, char *keydir, size_t keylen, 
 /*----------------------------------------------------------------------
  * Control channel (svcd_ctl.c, writer half in svcd_writer.c)
  */
-#ifdef __cplusplus
-#define SVCD_STATIC_ASSERT(c, m) static_assert(c, m)
-#else
-#define SVCD_STATIC_ASSERT(c, m) _Static_assert(c, m)
-#endif
-
 #define SVCD_CTL_MAGIC "SVCDCTL1"
 #define SVCD_CTL_VERSION 1
 #define SVCD_CTL_HEAD 4096
@@ -232,6 +292,14 @@ size_t svcd_zstd_bound(size_t n);
 size_t svcd_zstd_compress(void *dst, size_t cap, const void *src, size_t n, int level);
 /* Returns 0 if exactly n bytes were produced. */
 int svcd_zstd_decompress(void *dst, size_t n, const void *src, size_t stored);
+
+/* Every segment file of a store by number, also the ones after a missing
+ * number, which are not segments yet (svcd_store_gap): for what lists the
+ * files as they are (the index) */
+struct svcd_store;
+struct svcd_seg_info;
+size_t svcd_store_nfiles(const struct svcd_store *s);
+const struct svcd_seg_info *svcd_store_file(const struct svcd_store *s, size_t i);
 
 int svcd_write_all(int fd, const void *p, size_t n);
 int svcd_read_all(int fd, void *p, size_t n, uint64_t off);

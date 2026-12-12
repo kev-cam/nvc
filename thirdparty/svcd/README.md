@@ -1,7 +1,7 @@
 # libsvcd (vendored)
 
 The writer half of Super-VCD (libsvcd) and what its index needs, copied
-unchanged from `libsvcd/` in kev-cam/surfer-ams at 11178def:
+unchanged from `libsvcd/` in kev-cam/surfer-ams at 6fc15bda:
 `svcd.h`, `svcd_nvc.h` (the dialect nvc writes), `svcd_index.h`,
 `svcd_internal.h`, `svcd_util.c`, `svcd_cache.c`, `svcd_ctl.c` (the
 control channel), `svcd_writer.c`, `svcd_index.c`, and

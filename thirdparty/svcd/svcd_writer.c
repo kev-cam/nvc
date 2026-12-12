@@ -63,6 +63,9 @@ struct svcd_writer {
     uint64_t last_seal_ms; /* CLOCK_MONOTONIC_COARSE, for interval_ms */
     svcd_cache cache;      /* dirfd -1: buffers are anonymous and reused */
     uint64_t t_end;        /* time of the last seal (the END at close) */
+    uint32_t unit_mul;     /* the store unit; 0: not declared */
+    int32_t unit_exp;
+    svcd_time seg_base;    /* of the segment being filled; exp SVCD_EXP_NONE: none */
 
     /* Control channel (svcd_ctl.c); ctl NULL: none */
     svcd_ctl_page *ctl;
@@ -274,6 +277,7 @@ svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts, cha
     w->dirfd = -1;
     svcd_cache_none(&w->cache);
     w->last_seal_ms = svcd_now_ms();
+    svcd_time_set(&w->seg_base, 0, 0, SVCD_EXP_NONE);
 
     if (svcd_mkdirs(dir) != 0) {
         svcd_seterr(err, errlen, "svcd: cannot create %s: %s", dir, strerror(errno));
@@ -351,15 +355,26 @@ static int svcd_write_file_atomic(int dirfd, const char *name, const void *a, si
     return 0;
 }
 
+int svcd_writer_set_unit(svcd_writer *w, uint32_t mul, int32_t exp)
+{
+    if (w->have_schema || !mul || exp < SVCD_UNIT_EXP_MIN || exp > SVCD_UNIT_EXP_MAX) return -1;
+    w->unit_mul = mul;
+    w->unit_exp = exp;
+    return 0;
+}
+
 int svcd_writer_put_schema(svcd_writer *w, const char *dialect, const void *blob, size_t len)
 {
-    svcd_schema_head h;
+    svcd_schema_head2 h;
     memset(&h, 0, sizeof h);
-    memcpy(h.magic, SVCD_SCHEMA_MAGIC, 8);
+    memcpy(h.magic, SVCD_SCHEMA_MAGIC2, 8);
     h.version = SVCD_FORMAT_VERSION;
     h.dialect_len = (uint32_t)strlen(dialect);
     h.blob_len = len;
     h.blob_hash = svcd_hash(blob, len);
+    h.head_len = (uint32_t)sizeof h;
+    h.unit_mul = w->unit_mul;
+    h.unit_exp = w->unit_mul ? w->unit_exp : 0;
     if (svcd_write_file_atomic(w->dirfd, "schema", &h, sizeof h, dialect, h.dialect_len, blob,
                                len, 1)
         != 0)
@@ -393,6 +408,31 @@ void svcd_writer_commit(svcd_writer *w, size_t used, uint64_t t)
      * (read first, acquire) has the bytes of every step up to it */
     __atomic_store_n((uint64_t *)&h->committed, (uint64_t)used, __ATOMIC_RELEASE);
     __atomic_store_n((uint64_t *)&h->t_last, t, __ATOMIC_RELEASE);
+}
+
+/* 0 if base can be a segment's: an exponent of a segment unit, and within
+ * the range every time of a store is in */
+static int svcd_base_ok(const svcd_time *base)
+{
+    svcd_time z;
+    return svcd_time_rescale(base, SVCD_EXP_MIN, &z) == 0 && !(z.hi >> 63) ? 0 : -1;
+}
+
+int svcd_writer_seg_time(svcd_writer *w, const svcd_time *base)
+{
+    if (w->seg_base.exp != SVCD_EXP_NONE || svcd_base_ok(base) != 0) return -1;
+    svcd_time_set(&w->seg_base, base->lo, base->hi, base->exp);
+    svcd_buf *b = &w->bufs[w->cur];
+    if (b->map) {
+        /* The base, then its exponent (release): a reader that finds bytes
+         * committed in this segment loads the exponent after `committed`,
+         * and the base after the exponent */
+        svcd_raw_head *h = (svcd_raw_head *)b->map;
+        __atomic_store_n((uint64_t *)&h->base_lo, base->lo, __ATOMIC_RELAXED);
+        __atomic_store_n((uint64_t *)&h->base_hi, base->hi, __ATOMIC_RELAXED);
+        __atomic_store_n((int32_t *)&h->time_exp, base->exp, __ATOMIC_RELEASE);
+    }
+    return 0;
 }
 
 int svcd_writer_due(svcd_writer *w, size_t used)
@@ -466,7 +506,8 @@ static int svcd_put_block(int fd, uint32_t type, const void *raw, size_t n, int 
 }
 
 static int svcd_save_segment(svcd_writer *w, uint64_t seq, const char *log, size_t loglen,
-                             const void *kf, size_t kflen, uint64_t t0, uint64_t t1)
+                             const void *kf, size_t kflen, uint64_t t0, uint64_t t1,
+                             svcd_time base)
 {
     char name[32], tmp[40], line[160];
     snprintf(name, sizeof name, "%06llu.seg", (unsigned long long)seq);
@@ -482,6 +523,11 @@ static int svcd_save_segment(svcd_writer *w, uint64_t seq, const char *log, size
     h.seq = seq;
     h.t_first = t0;
     h.t_last = t1;
+    h.time_exp = base.exp;
+    if (base.exp != SVCD_EXP_NONE) {
+        h.base_lo = base.lo;
+        h.base_hi = base.hi;
+    }
     uint64_t total = sizeof h;
     int rc = svcd_write_all(fd, &h, sizeof h);
     if (kf) rc |= svcd_put_block(fd, SVCD_BLK_KEYFRAME, kf, kflen, w->o.zstd_level, w->zstd_ok, &total);
@@ -518,10 +564,23 @@ void svcd_writer_set_seq(svcd_writer *w, uint64_t seq)
     if (seq > w->seq) w->seq = seq;
 }
 
+int svcd_writer_save_segment_at(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
+                                const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last,
+                                const svcd_time *base)
+{
+    svcd_time b;
+    svcd_time_set(&b, 0, 0, SVCD_EXP_NONE);
+    if (base) {
+        if (svcd_base_ok(base) != 0) return -1;
+        svcd_time_set(&b, base->lo, base->hi, base->exp);
+    }
+    return svcd_save_segment(w, seq, (const char *)log, loglen, kf, kflen, t_first, t_last, b);
+}
+
 int svcd_writer_save_segment(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
                              const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last)
 {
-    return svcd_save_segment(w, seq, (const char *)log, loglen, kf, kflen, t_first, t_last);
+    return svcd_writer_save_segment_at(w, seq, log, loglen, kf, kflen, t_first, t_last, NULL);
 }
 
 /* Collect finished savers; returns how many buffers are still saving. */
@@ -579,7 +638,21 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
     svcd_buf *b = &w->bufs[i];
     size_t len = (size_t)(writep - b->base);
     w->t_end = t_last;
-    if (len == 0) return 0;
+    /* The segment's base is taken here, by value (the saver gets it before
+     * the fork), and the next segment starts without one.  Buffers that
+     * are reused (no cache) never pass through svcd_buf_new(), so this is
+     * the one place the pending base is reset. */
+    const svcd_time base = w->seg_base;
+    svcd_time_set(&w->seg_base, 0, 0, SVCD_EXP_NONE);
+    if (len == 0) {
+        /* Nothing to save: the buffer stays the open segment, and its
+         * writer starts over in it (a base set for a log that never got a
+         * byte is dropped with it) */
+        if (b->map && base.exp != SVCD_EXP_NONE)
+            __atomic_store_n((int32_t *)&((svcd_raw_head *)b->map)->time_exp,
+                             (int32_t)SVCD_EXP_NONE, __ATOMIC_RELEASE);
+        return 0;
+    }
     if (w->o.interval_ms) w->last_seal_ms = svcd_now_ms();
     uint64_t seq = w->seq++;
     svcd_reap(w);
@@ -620,7 +693,7 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
         if (pid == 0) {
             /* Child: only async-signal-safe-ish work plus malloc (glibc
              * resets its locks across fork) and zstd (own context). */
-            int rc = svcd_save_segment(w, seq, b->base, len, kf, kflen, t_first, t_last);
+            int rc = svcd_save_segment(w, seq, b->base, len, kf, kflen, t_first, t_last, base);
             svcd_buf_finish(b, len, kf, kflen, rc != 0);
             w->state[i] = rc ? SVCD_BUF_FAILED : SVCD_BUF_DONE;
             _exit(rc ? 1 : 0);
@@ -629,7 +702,7 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first, uint64_t t_
     if (pid < 0) {
         /* No fork (or not wanted): save here. */
         w->state[i] = SVCD_BUF_FREE;
-        int rc = svcd_save_segment(w, seq, b->base, len, kf, kflen, t_first, t_last);
+        int rc = svcd_save_segment(w, seq, b->base, len, kf, kflen, t_first, t_last, base);
         svcd_buf_finish(b, len, kf, kflen, rc != 0);
         if (rc != 0 && !w->failed) {
             w->failed = 1;

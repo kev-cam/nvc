@@ -107,6 +107,11 @@ typedef struct _fst_data {
    rt_tap_t      *tap;      // svcd: the in-line receiver it is dumped by
    bool           svcd_off;      // svcd: its M_OFF is in the log, no tap
    bool           svcd_pending;  // svcd: no tap, its M_OFF is due
+#ifdef HAVE_SVCD
+   bool           analog;        // svcd: a scalar real, recorded as events
+   uint32_t       aflags;        // svcd: its SVCD_NVC_AF_* bits
+   svcd_nvc_astate ast;          // svcd: the event the log has for it
+#endif
    fstHandle      handle[];
 } fst_data_t;
 
@@ -420,17 +425,32 @@ static inline char *svcd_put(char *wp, const void *p, size_t n)
    return wp + n;
 }
 
-// A TIME record: the records after it are in that delta cycle (16 bytes)
+// An exact time in the store's unit (femtoseconds)
+static inline svcd_time svcd_fs(uint64_t now)
+{
+   const svcd_time t = { .lo = now, .hi = 0, .exp = -15, .zero = 0 };
+   return t;
+}
+
+// The first record of a segment's log: the segment's time base is `now`
+// (records r2: every time in the log is an offset from it)
+static void svcd_seg_base(wave_dumper_t *wd, uint64_t now)
+{
+   const svcd_time base = svcd_fs(now);
+   if (svcd_writer_seg_time(wd->svcd, &base) != 0)
+      fatal_trace("cannot set the time base of a waveform store segment");
+   wd->svcd_first = now;
+   wd->svcd_now   = now;
+}
+
+// A TIME2 record: the records after it are in that delta cycle (at most
+// 19 bytes)
 static char *svcd_put_time(wave_dumper_t *wd, char *wp, uint64_t now,
                            unsigned delta)
 {
-   const uint32_t tag = SVCD_NVC_M_TIME;
-   const uint32_t d32 = delta;
-   wp = svcd_put(wp, &tag, 4);
-   wp = svcd_put(wp, &now, 8);
-   wp = svcd_put(wp, &d32, 4);
    if (wd->svcd_mark)
-      wd->svcd_first = now;
+      svcd_seg_base(wd, now);
+   wp = svcd_nvc_put_time2(wp, now - wd->svcd_now, delta);
    wd->svcd_now   = now;
    wd->svcd_delta = delta;
    wd->svcd_mark  = false;
@@ -445,14 +465,24 @@ static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
 
    svcd_lock(wd);
 
-   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, size + 32);
+   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, size + 48);
 
    if (wd->svcd_mark || now != wd->svcd_now || delta != wd->svcd_delta)
       wp = svcd_put_time(wd, wp, now, delta);
 
-   const uint32_t tag = data->index;
-   wp = svcd_put(wp, &tag, 4);
-   wp = svcd_put(wp, value, size);
+   if (data->analog) {
+      // A level: the event from now on (records r2)
+      double level;
+      memcpy(&level, value, sizeof(double));
+      const svcd_time t = svcd_fs(now);
+      wp = svcd_nvc_put_analog(wp, data->index, level, 0.0, data->aflags,
+                               &t, &data->ast);
+   }
+   else {
+      const uint32_t tag = data->index;
+      wp = svcd_put(wp, &tag, 4);
+      wp = svcd_put(wp, value, size);
+   }
 
    wd->svcd_wp = wp;
 
@@ -465,18 +495,29 @@ static void svcd_tap_cb(void *user, uint64_t now, unsigned delta,
 // values of those are not read
 static void *svcd_keyframe(wave_dumper_t *wd, uint64_t now, size_t *len)
 {
-   size_t total = 8;
-   for (int i = 0; i < wd->dumped.count; i++)
-      total += wd->dumped.items[i]->vsize;
+   size_t total = SVCD_NVC_KF_HEAD2;
+   for (int i = 0; i < wd->dumped.count; i++) {
+      const fst_data_t *data = wd->dumped.items[i];
+      total += data->analog ? SVCD_NVC_ASTATE_BYTES : data->vsize;
+   }
 
    const size_t nwords = (wd->dumped.count + 31) / 32;
    const size_t bmlen = wd->svcd_noff > 0 ? 4 * nwords : 0;
 
    char *kf = xmalloc(total + bmlen), *p = kf;
-   p = svcd_put(p, &now, 8);
+   const svcd_time t = svcd_fs(now);
+   p = svcd_put(p, &t.lo, 8);
+   p = svcd_put(p, &t.hi, 8);
+   p = svcd_put(p, &t.exp, 4);
+   p = svcd_put(p, &t.zero, 4);
    for (int i = 0; i < wd->dumped.count; i++) {
       fst_data_t *data = wd->dumped.items[i];
-      p = svcd_put(p, signal_value(data->signal), data->vsize);
+      if (data->analog) {
+         STATIC_ASSERT(sizeof(svcd_nvc_astate) == SVCD_NVC_ASTATE_BYTES);
+         p = svcd_put(p, &data->ast, SVCD_NVC_ASTATE_BYTES);
+      }
+      else
+         p = svcd_put(p, signal_value(data->signal), data->vsize);
    }
 
    if (bmlen > 0) {
@@ -520,7 +561,7 @@ static void svcd_flush_off(wave_dumper_t *wd, uint64_t now)
    svcd_lock(wd);
 
    char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp,
-                               16 + 8 * wd->svcd_pend.count);
+                               24 + 8 * wd->svcd_pend.count);
 
    if (wd->svcd_mark || now != wd->svcd_now)
       wp = svcd_put_time(wd, wp, now, 0);
@@ -669,12 +710,11 @@ static void svcd_close(rt_model_t *m, void *arg)
 
    char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, 32);
    if (wd->svcd_mark) {
-      // An empty segment would not be written: it has the time at least
-      wp = svcd_put_time(wd, wp, now, 0);
+      // After a seal the end alone: its own segment, based at the end
+      svcd_seg_base(wd, now);
+      wd->svcd_mark = false;
    }
-   const uint32_t tag = SVCD_NVC_M_END;
-   wp = svcd_put(wp, &tag, 4);
-   wp = svcd_put(wp, &now, 8);
+   wp = svcd_nvc_put_end2(wp, now - wd->svcd_now);
    wd->svcd_wp = wp;
 
    svcd_seal(wd, now);
@@ -722,7 +762,20 @@ static void svcd_put_var(text_buf_t *tb, fst_data_t *data)
 
    text_buf_t *aux = tb_new();
 
-   if (ft->fn == fst_fmt_int)
+   if (data->analog) {
+      // records r2: a real signal made of events (level, or level and
+      // slope), its keyframe state the event
+      v.fmt   = SVCD_NVC_F_ANALOG;
+      v.esize = 8;
+      v.size  = 64;
+      v.tsize = 0;
+      v.vsize = SVCD_NVC_ASTATE_BYTES;
+      if (data->aflags != 0) {
+         const uint32_t hd[2] = { data->aflags, 0 };
+         tb_catn(aux, (const char *)hd, 8);
+      }
+   }
+   else if (ft->fn == fst_fmt_int)
       v.fmt = SVCD_NVC_F_INT;
    else if (ft->fn == fst_fmt_real)
       v.fmt = SVCD_NVC_F_REAL;
@@ -826,11 +879,16 @@ static void svcd_put_schema(wave_dumper_t *wd)
       svcd_put_var(vars, wd->dumped.items[i]);
 
    text_buf_t *blob = tb_new();
+   // records r2: TIME2/END2 offsets from a segment base, reals as events
+   const uint32_t format[2] = { 2, 0 };
+   svcd_section(blob, SVCD_NVC_S_FORMAT, format, sizeof(format));
    svcd_section(blob, SVCD_NVC_S_HEADER, header, hlen);
    svcd_section(blob, SVCD_NVC_S_VARS, tb_get(vars), tb_len(vars));
    const char *info = PACKAGE_STRING;
    svcd_section(blob, SVCD_NVC_S_INFO, info, strlen(info));
 
+   if (svcd_writer_set_unit(wd->svcd, 1, -15) != 0)
+      fatal_trace("cannot set the time unit of the waveform store");
    if (svcd_writer_put_schema(wd->svcd, SVCD_NVC_DIALECT, tb_get(blob),
                               tb_len(blob)) != 0)
       fatal("cannot write the schema of the waveform store");
@@ -852,6 +910,10 @@ static void wave_watch(wave_dumper_t *wd, fst_data_t *data)
    if (wd->svcd != NULL) {
       // The tap is called now with the value now, the initial value
       data->vsize = data->signal->shared.size;
+      // A scalar real is made of events (records r2); real_vector and
+      // other arrays of reals stay raw values
+      data->analog = data->type->fn == fst_fmt_real && data->count == 1
+         && data->vsize == sizeof(double);
       data->tap = tap_signal(wd->model, data->signal, svcd_tap_cb, data);
       return;
    }

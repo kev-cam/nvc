@@ -22,7 +22,63 @@
 extern "C" {
 #endif
 
-#define SVCD_FORMAT_VERSION 1
+#define SVCD_FORMAT_VERSION 2      /* what this library writes */
+#define SVCD_FORMAT_MIN     1      /* oldest it reads */
+#define SVCD_EXP_NONE INT32_MIN    /* "no segment time" */
+#define SVCD_EXP_MIN  (-21)        /* finest segment unit: 1 zs */
+#define SVCD_EXP_MAX  0            /* coarsest segment unit: 1 s */
+
+/*----------------------------------------------------------------------
+ * Exact time: count x 10^exp seconds, a 128-bit count.
+ *
+ * Every time in a store satisfies count x 10^(exp + 21) < 2^127 (1.7e17 s),
+ * so any two can be brought to zs ticks in 128 bits; writers refuse to go
+ * past that.  The canonical form (one per instant) has the largest
+ * exponent <= 0 that keeps the count whole; zero is 0 x 10^0.
+ *
+ * A store has one unit for a whole run (the store unit, mul x 10^exp s,
+ * svcd_writer_set_unit): every 64-bit time outside a log is in it
+ * (t_first/t_last, svcd_writer_commit, the manifest, the index, the
+ * control channel).  A segment may have a time base in a unit of its own
+ * (svcd_writer_seg_time); the 64-bit numbers are then an index (floor),
+ * the base plus the log's offsets are the truth.
+ */
+typedef struct svcd_time {
+    uint64_t lo, hi; /* count = hi * 2^64 + lo */
+    int32_t exp;     /* of 10 seconds, SVCD_EXP_MIN..SVCD_EXP_MAX */
+    uint32_t zero;
+} svcd_time; /* 24 bytes */
+
+/* As given: not made canonical (a segment base keeps its segment's unit) */
+void svcd_time_set(svcd_time *t, uint64_t lo, uint64_t hi, int32_t exp);
+void svcd_time_canon(svcd_time *t);
+int svcd_time_cmp(const svcd_time *a, const svcd_time *b); /* -1, 0, 1 */
+/* count += ticks (of t's own exponent); -1 past the range (t is unchanged) */
+int svcd_time_add(svcd_time *t, uint64_t ticks);
+/* The same instant with another exponent: 0 exact, 1 floored, -1 past the
+ * range (or an exponent outside SVCD_EXP_MIN..SVCD_EXP_MAX) */
+int svcd_time_rescale(const svcd_time *t, int32_t exp, svcd_time *out);
+/* floor(t / (mul x 10^exp s)), saturated at UINT64_MAX - 1 (UINT64_MAX is
+ * SVCD_T_UNKNOWN); *exact (may be NULL): nothing was cut off */
+uint64_t svcd_time_to_units(const svcd_time *t, uint32_t mul, int32_t exp, int *exact);
+/* v units of mul x 10^exp s, canonical (saturated at the end of the range) */
+void svcd_time_from_units(svcd_time *t, uint64_t v, uint32_t mul, int32_t exp);
+/* "102ns", "1.5us", "250as", "3 zs", "0": 0 and a canonical time, or -1
+ * (a unit is needed unless the value is zero; nothing below 1 zs) */
+int svcd_time_parse_exact(const char *s, svcd_time *out);
+/* Exact, no space: the largest unit (s .. zs) in which the value is at
+ * least 1 and has at most 3 decimals ("1.5us", "4000.001us", "6ms");
+ * zero is "0s" */
+void svcd_time_format_exact(const svcd_time *t, char *buf, size_t n);
+
+/* The value of a real signal's event at t (>= t_event), bit-exact on every
+ * reader: the level if the event has no slope or t == t_event (also for
+ * t < t_event), else level + slope * dt with dt = svcd_dt_seconds(), as
+ * three separate IEEE-754 binary64 operations (no fused multiply-add).
+ * slope is per second. */
+double svcd_dt_seconds(const svcd_time *t, const svcd_time *t_event); /* 0.0 when t <= t_event */
+double svcd_analog_eval(double level, double slope, int has_slope, const svcd_time *t,
+                        const svcd_time *t_event);
 
 /*----------------------------------------------------------------------
  * Writer
@@ -59,6 +115,11 @@ void svcd_writer_opts_default(svcd_writer_opts *o);
 svcd_writer *svcd_writer_open(const char *dir, const svcd_writer_opts *opts,
                               char *err, size_t errlen);
 
+/* Before svcd_writer_put_schema(): the store unit, mul x 10^exp s (mul >= 1,
+ * exp -21..2).  Not called: the schema says "not declared" (unit_mul 0).
+ * -1 on a bad unit or after the schema. */
+int svcd_writer_set_unit(svcd_writer *w, uint32_t mul, int32_t exp);
+
 /* Write the schema: dialect name plus an opaque blob.  Once, before the
  * first seal. */
 int svcd_writer_put_schema(svcd_writer *w, const char *dialect,
@@ -77,17 +138,31 @@ size_t svcd_writer_segment_bytes(const svcd_writer *w);
  * (the end of a time step). */
 int svcd_writer_due(svcd_writer *w, size_t used);
 
-/* The log up to `used` bytes is complete, through time t.  A reader on
+/* The log up to `used` bytes is complete, through time t (store units: the
+ * floor of the time reached).  A reader on
  * this host following the run (svcd_store_map_open) sees that much of the
  * open segment.  One store and no system call; call it once per time step,
  * or not at all if nobody follows runs live. */
 void svcd_writer_commit(svcd_writer *w, size_t used, uint64_t t);
 
+/* The time base of the segment being filled: its log's times are base +
+ * offset in 10^base->exp s (the base is kept as given, not made canonical).
+ * Once per segment, after the previous seal (or open) and before the
+ * segment's first svcd_writer_commit() with used > 0.  A segment sealed
+ * without it has none (SVCD_EXP_NONE): its log carries absolute times in
+ * the dialect's own way.  Every svcd_writer_seal() ends it, also one that
+ * saves nothing because the log is empty: the log that starts then needs
+ * its own.  -1 past the range (or an exponent outside SVCD_EXP_MIN..
+ * SVCD_EXP_MAX), or when the segment has one already. */
+int svcd_writer_seg_time(svcd_writer *w, const svcd_time *base);
+
 /* Make room for at least `need` more bytes after writep.  The buffer may
  * move; returns the new write pointer (same offset). */
 char *svcd_writer_grow(svcd_writer *w, char *writep, size_t need);
 
-/* Seal [begin, writep) as the next segment, with times t_first..t_last.
+/* Seal [begin, writep) as the next segment, with times t_first..t_last
+ * (store units: the floor of the segment's first time, and of the time
+ * reached at the seal).
  * kf/kflen is a keyframe: the writer's state at the END of this log.  It
  * is read by the saver child after fork, so the caller may change it as
  * soon as this returns.  Afterwards the log restarts at log_begin(). */
@@ -99,6 +174,11 @@ int svcd_writer_seal(svcd_writer *w, char *writep, uint64_t t_first,
  * owner; they share the store but not the log buffers. */
 int svcd_writer_save_segment(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
                              const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last);
+/* The same with a time base (svcd_writer_seg_time); base NULL = none.  -1
+ * also when the base is past the range. */
+int svcd_writer_save_segment_at(svcd_writer *w, uint64_t seq, const void *log, size_t loglen,
+                                const void *kf, size_t kflen, uint64_t t_first, uint64_t t_last,
+                                const svcd_time *base);
 
 /* Number the next sealed segment `seq` (e.g. after segments written with
  * svcd_writer_save_segment); must be above every number used so far. */
@@ -115,20 +195,43 @@ typedef struct svcd_store svcd_store;
 
 typedef struct svcd_seg_info {
     uint64_t seq;
-    uint64_t t_first, t_last;
+    uint64_t t_first, t_last; /* store units (floor) */
     uint64_t log_raw, log_stored;
     uint64_t kf_raw, kf_stored;
     uint64_t file_bytes;
-} svcd_seg_info;
+    /* The segment's time base, (base_hi:base_lo) x 10^time_exp s */
+    uint64_t base_lo, base_hi;
+    int32_t time_exp; /* SVCD_EXP_NONE: none (every format 1 segment) */
+    uint32_t version; /* of the segment head */
+} svcd_seg_info;      /* 88 bytes */
 
+/* Refuses, with the reason in err, a store of a later format than
+ * SVCD_FORMAT_VERSION ("... is a format N store; this svcd reads formats 1
+ * to 2 (update svcd)") and a damaged schema.  Segments whose head does not
+ * match the schema's format are left out and make svcd_store_check() fail. */
 svcd_store *svcd_store_open(const char *dir, char *err, size_t errlen);
 void svcd_store_close(svcd_store *s);
+
+int svcd_store_format(const svcd_store *s); /* 1 or 2 */
+/* The store unit, mul x 10^exp s: 0, or -1 when the schema does not
+ * declare one (every format 1 store) */
+int svcd_store_unit(const svcd_store *s, uint32_t *mul, int32_t *exp);
 
 const char *svcd_store_dialect(const svcd_store *s);
 const void *svcd_store_schema(const svcd_store *s, size_t *len);
 
+/* The store's segments: 0, 1, ... as far as their files are all there,
+ * so index i is segment i (svcd_store_seg(s, i)->seq == i) in every call
+ * that takes an index.  The savers of a running writer can finish out of
+ * order: a segment file after a number that is still missing is not a
+ * segment until that one is saved (svcd_store_rescan). */
 size_t svcd_store_nsegs(const svcd_store *s);
 const svcd_seg_info *svcd_store_seg(const svcd_store *s, size_t i);
+/* How many segment files are there after the first missing number (0:
+ * none), and that number in *missing (may be NULL; == svcd_store_nsegs).
+ * In a store being written: saved ahead, the missing one is on its way.
+ * In a finished store: a segment is lost (svcd_store_check fails). */
+size_t svcd_store_gap(const svcd_store *s, uint64_t *missing);
 
 /* Load segment i.  *log and *kf are malloc'ed (free() them); either out
  * pointer may be NULL to skip that block.  Returns 0 or -1 (err). */
@@ -144,12 +247,18 @@ int svcd_store_map(svcd_store *s, size_t i, const void **log, size_t *loglen,
                    const void **kf, size_t *kflen, svcd_view **v,
                    char *err, size_t errlen);
 void svcd_view_release(svcd_view *v);
+/* The time base of a mapped segment: 0, or -1 when it has none.  For the
+ * open segment (svcd_store_map_open) it is read from the writer's header
+ * at the call: call it after loading `committed` (the writer sets the base
+ * before it first commits bytes of that segment). */
+int svcd_view_base(const svcd_view *v, svcd_time *base);
 /* Segments mapped so far: [0] from the cache, [1] decompressed into it,
  * [2] read into memory (no cache, or no room) */
 void svcd_store_map_stats(const svcd_store *s, uint64_t out[3]);
 
 /* Pick up segments saved since the store was opened (or last rescanned).
- * Returns how many are new, or -1. */
+ * Returns how many are new (segments: a file saved after a gap counts
+ * when the gap is filled), or -1. */
 int svcd_store_rescan(svcd_store *s);
 
 /* The segment a writer on this host is still filling, after the last one
@@ -167,8 +276,8 @@ int svcd_store_map_open(svcd_store *s, uint64_t *seq, const void **log, size_t *
  * there is none. */
 int svcd_store_tail(svcd_store *s, uint64_t *seq, uint64_t *committed);
 
-/* 0 if every segment is present, contiguous from 0, and its blocks
- * decompress and match their hashes. */
+/* 0 if every segment is present (no file after a missing number), of the
+ * schema's format, and its blocks decompress and match their hashes. */
 int svcd_store_check(svcd_store *s, char *err, size_t errlen);
 
 /* The open segment's extent as svcd_store_tail(), plus the time of the
@@ -177,6 +286,44 @@ int svcd_store_check(svcd_store *s, char *err, size_t errlen);
  * bytes of every step up to t_last are within committed; committed can
  * already hold the next step's.  -1 if there is none. */
 int svcd_store_tail_at(svcd_store *s, uint64_t *seq, uint64_t *committed, uint64_t *t_last);
+
+/* One look at what a writer on this host has not saved yet: the segments
+ * after the saved ones, by number from svcd_store_nsegs(s) on with none
+ * left out -- first the ones that are sealed and on their way to a file
+ * (SVCD_SEG_SAVING; SVCD_SEG_SAVED where the file is there already, after
+ * the number of one that is not: savers finish out of order), each with
+ * its whole log, and last the one the writer is filling (SVCD_SEG_OPEN),
+ * as far as it is committed.  While a segment is being saved it is the
+ * one svcd_store_map_open() and svcd_store_tail() give, and the open one
+ * is behind it: this look has both.
+ *
+ * The segments are listed again (svcd_store_rescan) when the writer has
+ * saved some since the last listing, so segs[0].seq is the number of
+ * saved segments when this returns.  Without an open one at the end the
+ * writer is between two segments, has ended, or a segment before its
+ * open one cannot be read from here (its saver failed, or its cache file
+ * is gone).  *n = 0: nothing unsaved can be read (a finished store;
+ * another host or user; no cache).
+ *
+ * 0 (*segs: malloc'ed, n entries; svcd_store_unsaved_free() it), -1 if
+ * the store cannot be listed, 1 if the writer seals faster than the
+ * store can be looked at. */
+enum { SVCD_SEG_OPEN = 1, SVCD_SEG_SAVING = 2, SVCD_SEG_SAVED = 3 };
+typedef struct svcd_unsaved {
+    uint64_t seq;       /* the segment's number */
+    uint64_t committed; /* bytes of its log: whole steps (sealed: all of it) */
+    uint64_t t_last;    /* store units: the time of the last step committed
+                           (it moves on steps that add no bytes; with nothing
+                           committed, the end of the segment before); of a
+                           sealed one, the time of its seal */
+    uint32_t state;     /* SVCD_SEG_* */
+    uint32_t zero;
+    const void *log;    /* `committed` bytes, valid until the look is freed */
+    svcd_view *v;       /* svcd_view_base(v, ..): its time base, once bytes
+                           are committed (format 2) */
+} svcd_unsaved;
+int svcd_store_unsaved(svcd_store *s, svcd_unsaved **segs, size_t *n);
+void svcd_store_unsaved_free(svcd_unsaved *segs, size_t n);
 
 /*----------------------------------------------------------------------
  * Control channel: pause, step, run until, seal and stop a running
@@ -226,7 +373,9 @@ typedef struct svcd_ctl_opts {
 enum { SVCD_CTL_OPT_NO_ENV = 1 };
 
 /* After svcd_writer_put_schema, on the thread that advances time.  Creates
- * the page and STORE/ctl unless SVCD_CTL=0.  Reads SVCD_PAUSE (start, or a
+ * the page and STORE/ctl unless SVCD_CTL=0.  o->time_mul x 10^o->time_exp
+ * must be the store unit (svcd_writer_set_unit): the channel's times and
+ * the store's 64-bit times are the same numbers.  Reads SVCD_PAUSE (start, or a
  * time with a fs/ps/ns/us/ms/s suffix or in raw units) and SVCD_RECORD
  * (none or all; none needs SELECT and the channel: without either it is
  * a warning and every unit is recorded), unless o->flags has

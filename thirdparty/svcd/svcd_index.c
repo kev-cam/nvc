@@ -689,8 +689,10 @@ int svcd_index_reindex(svcd_index *ix, const char *dir, char *err, size_t errlen
     memset(&c, 0, sizeof c);
     svcd_add_slice(&c, &id, &k);
     SVCD_IX(&c, "DEL", k.seg);
-    for (size_t i = 0; i < svcd_store_nsegs(s); ++i) {
-        const svcd_seg_info *g = svcd_store_seg(s, i);
+    /* (every file, as the savers announce them: also one saved ahead of
+     * a segment that is not there) */
+    for (size_t i = 0; i < svcd_store_nfiles(s); ++i) {
+        const svcd_seg_info *g = svcd_store_file(s, i);
         svcd_add_seg(&c, &k, g->seq, g->t_first, g->t_last, g->file_bytes);
     }
     svcd_add_scopes(&c, &k, &id, s);

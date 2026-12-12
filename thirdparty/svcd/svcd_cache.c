@@ -432,6 +432,7 @@ void *svcd_cache_create(svcd_cache *c, uint64_t seq, size_t cap, uint64_t t_last
     h->t_last = t_last;
     h->log_off = SVCD_RAW_HEAD;
     h->pid = (int32_t)getpid();
+    h->time_exp = SVCD_EXP_NONE; /* no segment time yet (base_lo, base_hi: zero) */
     h->state = SVCD_RAW_OPEN;
     *fdp = fd;
     return p;
