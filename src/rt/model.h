@@ -93,6 +93,12 @@ typedef struct _rt_tap rt_tap_t;
 typedef void (*rt_tap_fn_t)(void *user, uint64_t now, unsigned delta,
                             const void *value, size_t size);
 
+typedef void (*model_pwl_fn_t)(rt_signal_t *s, double level, double slope,
+                               void *ctx);
+void model_pwl_drain(rt_model_t *m, model_pwl_fn_t fn, void *ctx);
+bool model_pwl_ramp(rt_model_t *m, rt_signal_t *s, uint64_t *t0,
+                    double *v0, double *slope);
+
 rt_tap_t *tap_signal(rt_model_t *m, rt_signal_t *s, rt_tap_fn_t fn,
                      void *user);
 rt_tap_t *tap_net(rt_model_t *m, rt_signal_t *s, int elem, rt_tap_fn_t fn,

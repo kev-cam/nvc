@@ -328,6 +328,7 @@ typedef enum {
 
 ident_t well_known(well_known_t id);
 well_known_t is_well_known(ident_t ident);
+bool type_is_pwl(type_t type);
 void intern_strings(void);
 
 #endif  // _COMMON_H

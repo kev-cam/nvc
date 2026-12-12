@@ -8107,6 +8107,8 @@ static void lower_sub_signals(lower_unit_t *lu, type_t type, type_t var_type,
       well_known_t wk = is_well_known(type_ident(type_base_recur(type)));
       if (wk == W_IEEE_ULOGIC || wk == W_IEEE_LOGIC)
          flags |= SIG_F_STD_LOGIC;
+      else if (type_is_pwl(type))
+         flags |= SIG_F_PWL;
 
       vcode_reg_t flags_reg = emit_const(voffset, flags);
       vcode_reg_t sig = emit_init_signal(vtype, len_reg, size_reg, init_reg,

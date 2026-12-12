@@ -611,6 +611,25 @@ static void svcd_apply_select(wave_dumper_t *wd, uint64_t now)
          }
          // Its first call records the value now (takes svcd_lock)
          data->tap = tap_signal(wd->model, data->signal, svcd_tap_cb, data);
+
+         // A piecewise-linear signal in a ramp: the ramp as it began, so
+         // that later values are those of an uninterrupted run
+         uint64_t t0;
+         double v0, slope;
+         if (data->analog
+             && model_pwl_ramp(wd->model, data->signal, &t0, &v0, &slope)) {
+            svcd_nvc_astate st = { .flags = 0 };
+            const svcd_time t = svcd_fs(t0);
+            char tmp[64];
+            svcd_nvc_put_analog(tmp, data->index, v0, slope, data->aflags,
+                                &t, &st);   // (only for the state)
+            svcd_lock(wd);
+            char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, 48);
+            wp = svcd_nvc_put_analog_past(wp, data->index, &st, data->aflags);
+            data->ast = st;
+            wd->svcd_wp = wp;
+            svcd_unlock(wd);
+         }
       }
       else if (!on && data->tap != NULL) {
          tap_free(wd->model, data->tap);
@@ -664,6 +683,33 @@ static void svcd_control(wave_dumper_t *wd, rt_model_t *m, uint64_t now)
    }
 }
 
+// A piecewise-linear signal's ramp changed in the step that is ending: its
+// level now and slope toward the next point (0.0: a level).  Not while it
+// is selected out.
+static void svcd_pwl_cb(rt_signal_t *s, double level, double slope,
+                        void *ctx)
+{
+   wave_dumper_t *wd = ctx;
+   fst_data_t *data = hash_get(wd->bysignal, s);
+   if (data == NULL || !data->analog || data->tap == NULL)
+      return;
+
+   const uint64_t now = model_now(wd->model, NULL);
+
+   svcd_lock(wd);
+
+   char *wp = svcd_writer_grow(wd->svcd, wd->svcd_wp, 48);
+   if (wd->svcd_mark || now != wd->svcd_now)
+      wp = svcd_put_time(wd, wp, now, 0);
+
+   const svcd_time t = svcd_fs(now);
+   wp = svcd_nvc_put_analog(wp, data->index, level, slope, data->aflags,
+                            &t, &data->ast);
+   wd->svcd_wp = wp;
+
+   svcd_unlock(wd);
+}
+
 static void svcd_end_step(rt_model_t *m, void *arg)
 {
    wave_dumper_t *wd = arg;
@@ -671,6 +717,8 @@ static void svcd_end_step(rt_model_t *m, void *arg)
       return;
 
    const uint64_t now = model_now(m, NULL);
+
+   model_pwl_drain(m, svcd_pwl_cb, wd);
 
    if (wd->svcd_pend.count > 0)
       svcd_flush_off(wd, now);

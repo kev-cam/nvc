@@ -3218,3 +3218,58 @@ type_t merge_constraints(type_t to, type_t from)
 
    return sub;
 }
+
+// The user marked t piecewise-linear: the design unit declaring it (or a
+// type it is a subtype of) has `attribute PWL of <its name> : type is
+// TRUE' (or `: subtype is TRUE').  A real signal of such a type ramps from
+// its value now to its driver's next scheduled transaction, and is
+// recorded so in waveform stores.
+static bool type_has_pwl_spec(type_t t)
+{
+   if (!type_has_ident(t))
+      return false;
+
+   ident_t full = type_ident(t);
+   ident_t unit = ident_runtil(full, '.');
+   if (unit == full)
+      return false;
+
+   tree_t container = lib_get_qualified(unit);
+   if (container == NULL)
+      return false;
+
+   ident_t name = ident_rfrom(full, '.');
+   ident_t pwl = ident_new("PWL"), true_id = ident_new("TRUE");
+
+   const int ndecls = tree_decls(container);
+   for (int i = 0; i < ndecls; i++) {
+      tree_t d = tree_decl(container, i);
+      if (tree_kind(d) != T_ATTR_SPEC || tree_ident(d) != pwl)
+         continue;
+      else if (tree_subkind(d) != SPEC_EXACT || tree_ident2(d) != name)
+         continue;
+      else if (tree_class(d) != C_TYPE && tree_class(d) != C_SUBTYPE)
+         continue;
+      else if (!tree_has_value(d))
+         continue;
+
+      tree_t value = tree_value(d);
+      return tree_kind(value) == T_REF && tree_ident(value) == true_id;
+   }
+
+   return false;
+}
+
+bool type_is_pwl(type_t type)
+{
+   if (!type_is_real(type))
+      return false;
+
+   for (type_t t = type;; t = type_base(t)) {
+      if (type_has_pwl_spec(t))
+         return true;
+      else if (type_kind(t) != T_SUBTYPE)
+         return false;
+   }
+}
+
