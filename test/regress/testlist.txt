@@ -1293,3 +1293,4 @@ svcd1           shell
 svcd2           shell
 svcd3           shell
 svcd4           shell
+wave14          wave,2040,dump-arrays

@@ -170,6 +170,35 @@ static bool wave_should_dump(rt_scope_t *scope, ident_t id);
 static void wave_mark_scope(const char *path);
 static void wave_check_scopes(void);
 
+// Is D an implicit signal X'DRIVER or X'OTHER (--std=2040): what a port or
+// signal sends and what it is handed.  They are dumped next to X.
+static bool is_driver_or_other(tree_t d)
+{
+   if (tree_kind(d) != T_IMPLICIT_SIGNAL)
+      return false;
+
+   const implicit_kind_t kind = tree_subkind(d);
+   return kind == IMPLICIT_DRIVER || kind == IMPLICIT_OTHER;
+}
+
+// The name D is dumped under: its own, but X'DRIVER and X'OTHER (implicit
+// signals named X$driver and X$other) as X'driver and X'other, next to X.
+// (An external name reaches them as X.driver, but X is a variable when it
+// is a scalar, and a record's scope holds its fields only.)
+static ident_t wave_decl_name(tree_t d)
+{
+   ident_t id = tree_ident(d);
+   if (!is_driver_or_other(d))
+      return id;
+
+   char *name LOCAL = xstrdup(istr(id));
+   char *dollar = strchr(name, '$');
+   if (dollar == NULL)
+      return id;
+   *dollar = '\'';
+   return ident_new(name);
+}
+
 static bool should_dump_array(tree_t where, unsigned length)
 {
    const unsigned limit = opt_get_int(OPT_DUMP_ARRAYS);
@@ -1313,7 +1342,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
                        &dir, &length);
 
    tb_rewind(tb);
-   tb_istr(tb, tree_ident(d));
+   tb_istr(tb, wave_decl_name(d));
    tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
    tb_downcase(tb);
 
@@ -1367,7 +1396,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->type  = ft;
 
       tb_rewind(tb);
-      tb_istr(tb, tree_ident(d));
+      tb_istr(tb, wave_decl_name(d));
       tb_downcase(tb);
 
       int pos = 0;
@@ -1385,7 +1414,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->type  = ft;
 
       tb_rewind(tb);
-      tb_istr(tb, tree_ident(d));
+      tb_istr(tb, wave_decl_name(d));
       tb_downcase(tb);
 
       const size_t pfxlen = tb_len(tb);
@@ -1432,7 +1461,7 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    }
 
    tb_rewind(tb);
-   tb_istr(tb, tree_ident(d));
+   tb_istr(tb, wave_decl_name(d));
    tb_downcase(tb);
 
    data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type, 0);
@@ -1498,7 +1527,7 @@ static void fst_create_record_var(wave_dumper_t *wd, tree_t d,
                                   const char *suffix, text_buf_t *tb)
 {
    tb_rewind(tb);
-   tb_istr(tb, tree_ident(d));
+   tb_istr(tb, wave_decl_name(d));
    tb_cat(tb, suffix);
    tb_downcase(tb);
 
@@ -1583,7 +1612,7 @@ static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
    type_t type = tree_type(d);
 
    tb_rewind(tb);
-   tb_istr(tb, tree_ident(d));
+   tb_istr(tb, wave_decl_name(d));
    if (type_is_array(type)) {
       int64_t left, right, length;
       range_kind_t dir;
@@ -1849,6 +1878,11 @@ static bool fst_block_dumps_any(wave_dumper_t *wd, tree_t block)
          if (wave_should_dump(scope, tree_ident(d)))
             return true;
          break;
+      case T_IMPLICIT_SIGNAL:
+         if (is_driver_or_other(d)
+             && wave_should_dump(scope, wave_decl_name(d)))
+            return true;
+         break;
       case T_VERILOG:
          {
             vlog_node_t v = tree_vlog(d);
@@ -1919,6 +1953,13 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
       switch (tree_kind(d)) {
       case T_SIGNAL_DECL:
          if (wave_should_dump(scope, tree_ident(d)))
+            fst_process_signal(wd, scope, d, tree_type(d), tb);
+         break;
+      case T_IMPLICIT_SIGNAL:
+         // What X'DRIVER sends and X'OTHER is handed, as X'driver and
+         // X'other (the other implicit signals follow from X)
+         if (is_driver_or_other(d)
+             && wave_should_dump(scope, wave_decl_name(d)))
             fst_process_signal(wd, scope, d, tree_type(d), tb);
          break;
       case T_VERILOG:

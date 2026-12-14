@@ -1436,6 +1436,23 @@ dumped without
 .Fl \-dump-arrays ,
 instances are module scopes and blocks begin scopes, and a VCD file has
 no VHDL type extensions.
+.Pp
+Under
+.Fl \-std=2040
+the implicit signals
+.Ql X'driver ,
+what a port or signal
+.Ql X
+sends, and
+.Ql X'other ,
+what it is handed, are dumped next to
+.Ql X
+under those names (an external name reaches them as
+.Ql X.driver
+and
+.Ql X.other ) .
+Inclusion and exclusion patterns match them by those names, as in
+.Ql *'driver .
 .\" ------------------------------------------------------------
 .\" VHPI
 .\" ------------------------------------------------------------

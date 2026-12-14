@@ -23,6 +23,8 @@
   nets bypass the resolver).
 - Process and nexus vtable dispatch for hot-swappable behavior.
 - Auto-translation of `.v`/`.sv` files via sv2ghdl when available.
+- Under `--std=2040` the implicit signals `X'driver` and `X'other` are
+  dumped in the waveform data, next to `X` under those names.
 - 24 Verilog math system functions (`$sqrt`, `$ln`, `$pow`, etc.)
   implemented as VPI builtins.
 - Verilog `\`timescale` support with delay scaling at parse time.
