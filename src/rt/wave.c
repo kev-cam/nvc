@@ -144,6 +144,8 @@ typedef struct _wave_dumper {
    fst_type_t    *datatypes[DT_STRING + 1];
    data_array_t   dumped;
    hash_t        *bysignal;   // rt_signal_t -> fst_data_t
+   tree_t         rename_decl;   // Dumped as RENAME here: an alias of it
+   ident_t        rename;
 #ifdef HAVE_SVCD
    svcd_writer   *svcd;       // --format=svcd: the store, else NULL
    char          *svcd_wp;    // Write pointer in the store's log
@@ -197,6 +199,16 @@ static ident_t wave_decl_name(tree_t d)
       return id;
    *dollar = '\'';
    return ident_new(name);
+}
+
+// The name D's variable or record scope is given here: an alias of an
+// external name dumps the object it names under the alias's name
+static ident_t wave_var_name(wave_dumper_t *wd, tree_t d)
+{
+   if (d == wd->rename_decl)
+      return wd->rename;
+   else
+      return wave_decl_name(d);
 }
 
 static bool should_dump_array(tree_t where, unsigned length)
@@ -1342,7 +1354,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
                        &dir, &length);
 
    tb_rewind(tb);
-   tb_istr(tb, wave_decl_name(d));
+   tb_istr(tb, wave_var_name(wd, d));
    tb_printf(tb, "[%"PRIi64":%"PRIi64"]", left, right);
    tb_downcase(tb);
 
@@ -1396,7 +1408,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->type  = ft;
 
       tb_rewind(tb);
-      tb_istr(tb, wave_decl_name(d));
+      tb_istr(tb, wave_var_name(wd, d));
       tb_downcase(tb);
 
       int pos = 0;
@@ -1414,7 +1426,7 @@ static void fst_create_array_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
       data->type  = ft;
 
       tb_rewind(tb);
-      tb_istr(tb, wave_decl_name(d));
+      tb_istr(tb, wave_var_name(wd, d));
       tb_downcase(tb);
 
       const size_t pfxlen = tb_len(tb);
@@ -1461,7 +1473,7 @@ static void fst_create_scalar_var(wave_dumper_t *wd, tree_t d, rt_signal_t *s,
    }
 
    tb_rewind(tb);
-   tb_istr(tb, wave_decl_name(d));
+   tb_istr(tb, wave_var_name(wd, d));
    tb_downcase(tb);
 
    data->handle[0] = fst_create_handle(wd, data, tb_get(tb), dir, type, 0);
@@ -1527,7 +1539,7 @@ static void fst_create_record_var(wave_dumper_t *wd, tree_t d,
                                   const char *suffix, text_buf_t *tb)
 {
    tb_rewind(tb);
-   tb_istr(tb, wave_decl_name(d));
+   tb_istr(tb, wave_var_name(wd, d));
    tb_cat(tb, suffix);
    tb_downcase(tb);
 
@@ -1612,7 +1624,7 @@ static void fst_alias_var(wave_dumper_t *wd, tree_t d, rt_scope_t *scope,
    type_t type = tree_type(d);
 
    tb_rewind(tb);
-   tb_istr(tb, wave_decl_name(d));
+   tb_istr(tb, wave_var_name(wd, d));
    if (type_is_array(type)) {
       int64_t left, right, length;
       range_kind_t dir;
@@ -1655,6 +1667,41 @@ static void fst_process_signal(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
          fst_create_record_array_var(wd, d, sub, type, 0, 0,
                                      sub->children.count, "", tb);
    }
+}
+
+// The signal an alias of an external name, such as
+// alias d is << signal .top.x.driver : t >>, names, and the scope of it
+static bool fst_external_alias(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
+                               tree_t *target, rt_scope_t **where)
+{
+   if (tree_kind(d) != T_ALIAS)
+      return false;
+
+   tree_t value = tree_value(d);
+   if (tree_kind(value) != T_EXTERNAL_NAME || tree_class(value) != C_SIGNAL)
+      return false;
+
+   return find_external(wd->model, scope, value, target, where);
+}
+
+// The alias D is dumped as the signal it names, under its own name: as an
+// alias of the signal's variables (or, when the signal is not dumped yet,
+// as the signal, which is then the alias)
+static void fst_process_alias(wave_dumper_t *wd, rt_scope_t *scope, tree_t d,
+                              text_buf_t *tb)
+{
+   tree_t target;
+   rt_scope_t *where;
+   if (!fst_external_alias(wd, scope, d, &target, &where))
+      return;
+
+   wd->rename_decl = target;
+   wd->rename      = tree_ident(d);
+
+   fst_process_signal(wd, where, target, tree_type(target), tb);
+
+   wd->rename_decl = NULL;
+   wd->rename      = NULL;
 }
 
 static fst_type_t *fst_get_data_type(wave_dumper_t *wd, data_type_t dt)
@@ -1883,6 +1930,15 @@ static bool fst_block_dumps_any(wave_dumper_t *wd, tree_t block)
              && wave_should_dump(scope, wave_decl_name(d)))
             return true;
          break;
+      case T_ALIAS:
+         {
+            tree_t target;
+            rt_scope_t *where;
+            if (wave_should_dump(scope, tree_ident(d))
+                && fst_external_alias(wd, scope, d, &target, &where))
+               return true;
+         }
+         break;
       case T_VERILOG:
          {
             vlog_node_t v = tree_vlog(d);
@@ -1961,6 +2017,11 @@ static void fst_walk_design(wave_dumper_t *wd, tree_t block)
          if (is_driver_or_other(d)
              && wave_should_dump(scope, wave_decl_name(d)))
             fst_process_signal(wd, scope, d, tree_type(d), tb);
+         break;
+      case T_ALIAS:
+         // An external name's signal, under the alias's name
+         if (wave_should_dump(scope, tree_ident(d)))
+            fst_process_alias(wd, scope, d, tb);
          break;
       case T_VERILOG:
          {

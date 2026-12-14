@@ -301,6 +301,11 @@ void x_bind_external(tree_t name, jit_handle_t scope, jit_scalar_t *args)
 
    void *ptr = jit_get_frame_var(j, handle, tree_ident(where));
 
+   rt_model_t *m = get_model_or_null();
+   if (m != NULL && !is_array_element && tree_class(name) == C_SIGNAL)
+      model_note_external(m, name, where,
+                          tree_from_object(jit_get_object(j, handle)));
+
    if (is_array_element) {
       if (!type_const_bounds(type))
          jit_msg(tree_loc(name), DIAG_FATAL,

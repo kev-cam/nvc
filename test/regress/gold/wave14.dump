@@ -1,3 +1,15 @@
+$comment wave14.mirror.s_drv.freq is aliased to freq $end
+$comment wave14.mirror.s_drv.lines[0].re is aliased to re $end
+$comment wave14.mirror.s_drv.lines[0].im is aliased to im $end
+$comment wave14.mirror.s_drv.lines[1].re is aliased to re $end
+$comment wave14.mirror.s_drv.lines[1].im is aliased to im $end
+$comment wave14.mirror.s_oth.freq is aliased to freq $end
+$comment wave14.mirror.s_oth.lines[0].re is aliased to re $end
+$comment wave14.mirror.s_oth.lines[0].im is aliased to im $end
+$comment wave14.mirror.s_oth.lines[1].re is aliased to re $end
+$comment wave14.mirror.s_oth.lines[1].im is aliased to im $end
+$comment wave14.mirror.n_drv is aliased to n'driver $end
+$comment wave14.mirror.n_oth is aliased to n'other $end
 #0 wave14.n'other 00000000000000000000000000000110
 #0 wave14.s'other.lines[1].im 4
 #0 wave14.s'other.lines[1].re 3

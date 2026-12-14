@@ -35,6 +35,16 @@ typedef A(rt_signal_t *) signal_list_t;
 typedef A(rt_proc_t *) proc_list_t;
 typedef A(rt_alias_t *) alias_list_t;
 
+// An external name an instance bound when it was elaborated (an alias of
+// << signal .top.x : T >>): the object it names, in the block declaring it
+typedef struct {
+   tree_t name;    // The T_EXTERNAL_NAME
+   tree_t decl;    // The object it names
+   tree_t block;   // Where that is declared
+} rt_ename_t;
+
+typedef A(rt_ename_t) ename_list_t;
+
 typedef enum {
    W_PROC, W_WATCH, W_IMPLICIT, W_PROPERTY, W_TRANSFER, W_TRIGGER, W_ASSIGN,
 } wakeable_kind_t;
@@ -351,6 +361,7 @@ typedef struct _rt_scope {
    signal_list_t    signals;
    proc_list_t      procs;
    alias_list_t     aliases;
+   ename_list_t     enames;
    prop_list_t      properties;
    rt_scope_kind_t  kind;
    rt_scope_flags_t flags;

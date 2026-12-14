@@ -25,6 +25,8 @@
 - Auto-translation of `.v`/`.sv` files via sv2ghdl when available.
 - Under `--std=2040` the implicit signals `X'driver` and `X'other` are
   dumped in the waveform data, next to `X` under those names.
+- Aliases of external signal names (`alias d is << signal .top.x : t >>`)
+  are dumped under their own names, as aliases of the signals they name.
 - 24 Verilog math system functions (`$sqrt`, `$ln`, `$pow`, etc.)
   implemented as VPI builtins.
 - Verilog `\`timescale` support with delay scaling at parse time.

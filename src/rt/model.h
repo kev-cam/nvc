@@ -148,6 +148,10 @@ rt_scope_t *find_scope(rt_model_t *m, tree_t container);
 rt_scope_t *root_scope(rt_model_t *m);
 rt_scope_t *child_scope(rt_scope_t *scope, tree_t decl);
 rt_scope_t *child_scope_at(rt_scope_t *scope, int index);
+void model_note_external(rt_model_t *m, tree_t name, tree_t decl,
+                         tree_t block);
+bool find_external(rt_model_t *m, rt_scope_t *scope, tree_t name,
+                   tree_t *decl, rt_scope_t **where);
 rt_signal_t *find_signal(rt_scope_t *scope, tree_t decl);
 rt_proc_t *find_proc(rt_scope_t *scope, tree_t proc);
 bool is_signal_scope(rt_scope_t *scope);

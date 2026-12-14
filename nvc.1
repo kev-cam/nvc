@@ -1453,6 +1453,12 @@ and
 .Ql X.other ) .
 Inclusion and exclusion patterns match them by those names, as in
 .Ql *'driver .
+.Pp
+An alias of an external signal name, such as
+.Ql alias d is << signal .top.u.x \&: t >> ,
+is dumped under its own name as an alias of the signal it names: it
+shares that signal's data in the waveform, so it costs no space.
+If the signal itself is left out by a pattern, the alias holds the data.
 .\" ------------------------------------------------------------
 .\" VHPI
 .\" ------------------------------------------------------------

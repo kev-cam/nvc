@@ -1122,6 +1122,8 @@ static void cleanup_scope(rt_model_t *m, rt_scope_t *scope)
       free(scope->aliases.items[i]);
    ACLEAR(scope->aliases);
 
+   ACLEAR(scope->enames);
+
    for (int i = 0; i < scope->properties.count; i++) {
       rt_prop_t *p = scope->properties.items[i];
       mask_free(&p->state);
@@ -1399,6 +1401,44 @@ rt_scope_t *child_scope(rt_scope_t *scope, tree_t decl)
 rt_scope_t *child_scope_at(rt_scope_t *scope, int index)
 {
    return AGET(scope->children, index);
+}
+
+void model_note_external(rt_model_t *m, tree_t name, tree_t decl,
+                         tree_t block)
+{
+   // Kept for the instance being elaborated, whose alias declarations
+   // bind their external names now: the waveform dumper names them
+   rt_scope_t *scope = model_thread(m)->active_scope;
+   if (scope == NULL)
+      return;
+
+   for (int i = 0; i < scope->enames.count; i++) {
+      if (scope->enames.items[i].name == name)
+         return;   // Already noted
+   }
+
+   rt_ename_t e = { name, decl, block };
+   APUSH(scope->enames, e);
+}
+
+bool find_external(rt_model_t *m, rt_scope_t *scope, tree_t name,
+                   tree_t *decl, rt_scope_t **where)
+{
+   for (int i = 0; i < scope->enames.count; i++) {
+      rt_ename_t *e = &(scope->enames.items[i]);
+      if (e->name != name)
+         continue;
+
+      rt_scope_t *s = find_scope(m, e->block);
+      if (s == NULL)
+         return false;   // In a package
+
+      *decl = e->decl;
+      *where = s;
+      return true;
+   }
+
+   return false;
 }
 
 const void *signal_value(rt_signal_t *s)
