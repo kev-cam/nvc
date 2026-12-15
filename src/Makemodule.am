@@ -77,6 +77,7 @@ CLEANFILES += lib/libnvc.so
 
 # Install libnvc.so alongside the binary
 install-exec-hook::
+	$(MKDIR_P) $(DESTDIR)$(libdir)
 	$(INSTALL_PROGRAM) lib/libnvc.so $(DESTDIR)$(libdir)/libnvc.so
 
 uninstall-hook::
